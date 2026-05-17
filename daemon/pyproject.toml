@@ -1,0 +1,22 @@
+[project]
+name = "mcptunnel"
+version = "0.1.0"
+description = "Local daemon — expose local MCP servers to claude.ai via a tunnel relay"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=3.2.4",
+    "httpx>=0.28.1",
+    "websockets>=13.0",
+]
+
+[project.scripts]
+mcptunnel = "mcptunnel.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.9.0",
+]
