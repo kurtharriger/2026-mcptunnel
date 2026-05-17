@@ -28,13 +28,13 @@ wss://mcptunnel.<your-subdomain>.workers.dev
 
 ## Custom domain (optional)
 
-If you want the relay on your own domain, edit `wrangler.toml`, uncomment and update the `routes` line, then redeploy:
+If you want the relay on your own domain, edit `wrangler.toml`, uncomment and update the `routes` line, then redeploy once:
 
 ```toml
-routes = [{ pattern = "tunnel.yourdomain.com/*", zone_name = "yourdomain.com" }]
+routes = [{ pattern = "tunnel.yourdomain.com", custom_domain = true }]
 ```
 
-Requires `yourdomain.com` to be an active proxied zone in your Cloudflare account.
+Cloudflare creates the DNS record automatically — no manual DNS setup required. The custom domain persists in Cloudflare after registration, so you can comment the line back out and future deploys won't affect it.
 
 ## Endpoints
 
