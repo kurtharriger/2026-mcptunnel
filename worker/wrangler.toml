@@ -3,8 +3,9 @@ main = "src/index.ts"
 compatibility_date = "2025-01-01"
 compatibility_flags = ["nodejs_compat"]
 
-# Route all traffic through the Worker on your custom domain.
-# Uncomment and fill in after `wrangler deploy` succeeds once.
+# Optional: attach to a custom domain.
+# Without this, the worker is available at mcptunnel.<your-subdomain>.workers.dev (no domain needed).
+# To use a custom domain, kurtharriger.com must be an active proxied zone in your Cloudflare account.
 # routes = [{ pattern = "tunnel.kurtharriger.com/*", zone_name = "kurtharriger.com" }]
 
 [durable_objects]

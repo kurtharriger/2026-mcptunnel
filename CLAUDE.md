@@ -13,7 +13,7 @@ A two-part system that exposes local MCP servers to remote clients (claude.ai, c
 
 ```
 claude.ai
-  → POST https://tunnel.kurtharriger.com/{instance_id}/mcp?key=K
+  → POST https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=K
       → Cloudflare Worker routes to TunnelSession DO
           ↔ WebSocket (outbound from local machine)
               → local daemon
@@ -189,26 +189,6 @@ Current MCP ecosystem (claude.ai, chatgpt custom GPTs) does not support `Authori
 
 ---
 
-## What's implemented vs target
+## Known gaps
 
-| Feature | Status |
-|---|---|
-| Worker: WebSocket relay + DO | ✅ |
-| Worker: health endpoint | ✅ |
-| Worker: stateless auth (hash comparison, no stored credentials) | ✅ |
-| Worker: RT via Authorization header (not URL) | ✅ |
-| Worker: two-segment path routing (registration_id / key_id) | ✅ |
-| Daemon: WebSocket relay loop + reconnect | ✅ |
-| Daemon: RT in Authorization: Bearer header | ✅ |
-| Daemon: informational-only hello (no keys array) | ✅ |
-| Daemon: mcptunnel_health built-in tool | ✅ |
-| Daemon: serve command (local HTTP + key auth) | ✅ |
-| Daemon: daemon command (tunnel only) | ✅ |
-| Daemon: start command (serve + tunnel) | ✅ |
-| Daemon: check command | ✅ |
-| Config: auth_key at top level | ✅ |
-| Config: serve + tunnel sections | ✅ |
-| Config: registration_key in tunnel | ✅ |
-| Config: registration_id + key_id derived from secrets | ✅ |
-| Config: ephemeral key for serve without config | ✅ |
-| Daemon: tunnel register command | ❌ (edit config manually for now) |
+- `mcptunnel tunnel register` — add/update tunnel section interactively. Edit config manually for now.

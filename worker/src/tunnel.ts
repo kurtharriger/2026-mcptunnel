@@ -24,10 +24,6 @@
  *        → key validated; returns in-memory daemon info + request stats.
  */
 
-export interface Env {
-  SESSIONS: DurableObjectNamespace;
-}
-
 interface Pending {
   resolve: (r: Response) => void;
   timeoutId: ReturnType<typeof setTimeout>;
@@ -51,7 +47,7 @@ export class TunnelSession implements DurableObject {
   private totalRequests = 0;
   private lastRequestAt: number | null = null;
 
-  constructor(private state: DurableObjectState, _env: Env) {}
+  constructor(private state: DurableObjectState, _env: unknown) {}
 
   // ---------- Routing ----------
 
