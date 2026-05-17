@@ -26,12 +26,12 @@ export default {
 
     if (!userId || !endpoint) {
       return new Response(
-        'mcptunnel\n\nEndpoints:\n  /{userId}/mcp      – MCP endpoint (add to claude.ai)\n  /{userId}/connect  – daemon WebSocket (run mcptunnel daemon)\n',
+        'mcptunnel\n\nEndpoints:\n  /{userId}/mcp           – MCP endpoint (add to claude.ai)\n  /{userId}/connect       – daemon WebSocket (run mcptunnel daemon)\n  /{userId}/health?key=K  – status: daemon connected, last request, server list\n',
         { status: 400, headers: { 'Content-Type': 'text/plain' } }
       );
     }
 
-    if (endpoint !== 'mcp' && endpoint !== 'connect') {
+    if (endpoint !== 'mcp' && endpoint !== 'connect' && endpoint !== 'health') {
       return new Response('Not found', { status: 404 });
     }
 

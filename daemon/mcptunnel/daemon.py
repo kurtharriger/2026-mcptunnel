@@ -5,20 +5,24 @@ Connects to the tunnel relay (Cloudflare Worker + Durable Object) and forwards
 MCP requests to locally running MCP servers.
 
 Protocol over the relay WebSocket:
+  Daemon → relay: {"type":"hello","version":"...","hostname":"...","servers":[...]}
+    Sent immediately on connect so the relay can report daemon info via /health.
+
   Relay → daemon: {"requestId": "uuid", "headers": {...}, "body": "<json string>"}
   Daemon → relay: {"requestId": "uuid", "status": 200, "headers": {...}, "body": "<json string>"}
 
-The daemon builds a fastmcp aggregating server from all configured backends and
-calls it via httpx's ASGITransport — no local port binding required.
+The daemon builds a fastmcp server from configured backends plus a built-in
+mcptunnel_health tool, then calls it via httpx ASGITransport — no port binding needed.
 
-Multi-server note: fastmcp's import_server() merges tools without namespacing.
-If your servers have colliding tool names, add a TODO to switch to mount() with prefixes.
+servers config can be empty; you still get the mcptunnel_health tool to verify the tunnel.
 """
 
 import asyncio
 import contextlib
 import json
 import logging
+import socket
+import time
 from typing import Any
 
 import httpx
@@ -30,6 +34,7 @@ from fastmcp.client.transports.stdio import StdioTransport
 logger = logging.getLogger(__name__)
 
 _RECONNECT_DELAY_S = 5
+_VERSION = "0.1.0"
 
 
 async def run(cfg: dict[str, Any]) -> None:
@@ -41,26 +46,41 @@ async def run(cfg: dict[str, Any]) -> None:
     relay_url = cfg["relay_url"]
     user_id = cfg["user_id"]
     key = cfg["key"]
+    servers = cfg.get("servers", [])
 
-    logger.info("Building local MCP aggregator from %d server(s)…", len(cfg["servers"]))
-    app = await _build_app(cfg["servers"])
+    logger.info("Building MCP app (%d configured server(s) + built-in health tool)…", len(servers))
+    start_time = time.time()
+    app = await _build_app(cfg, start_time)
 
     ws_url = f"{relay_url}/{user_id}/connect?key={key}"
-    http_url = relay_url.replace("wss://", "https://").replace("ws://", "http://")
-    mcp_url = f"{http_url}/{user_id}/mcp?key={key}"
+    http_base = relay_url.replace("wss://", "https://").replace("ws://", "http://")
+    mcp_url = f"{http_base}/{user_id}/mcp?key={key}"
 
     print(f"\nAdd to claude.ai → Settings → MCP Servers:\n  {mcp_url}\n")
 
-    while True:
-        logger.info("Connecting to relay %s …", ws_url)
-        try:
-            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
-                logger.info("Connected. Waiting for requests.")
-                async for raw in ws:
-                    asyncio.create_task(_handle(ws, app, raw))
-        except Exception as exc:
-            logger.warning("Relay disconnected (%s). Retrying in %ds…", exc, _RECONNECT_DELAY_S)
-            await asyncio.sleep(_RECONNECT_DELAY_S)
+    hello = json.dumps({
+        "type": "hello",
+        "version": _VERSION,
+        "hostname": socket.gethostname(),
+        "servers": [s["name"] for s in servers],
+    })
+
+    # The fastmcp ASGI app requires its lifespan to be active before handling
+    # requests — it initialises the StreamableHTTPSessionManager task group on
+    # startup.  We wrap the entire relay loop inside that context so the app
+    # stays live for the daemon's lifetime.
+    async with app.router.lifespan_context(app):
+        while True:
+            logger.info("Connecting to relay %s …", ws_url)
+            try:
+                async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                    await ws.send(hello)
+                    logger.info("Connected. Waiting for requests.")
+                    async for raw in ws:
+                        asyncio.create_task(_handle(ws, app, raw))
+            except Exception as exc:
+                logger.warning("Relay disconnected (%s). Retrying in %ds…", exc, _RECONNECT_DELAY_S)
+                await asyncio.sleep(_RECONNECT_DELAY_S)
 
 
 async def _handle(ws: Any, app: Any, raw: str | bytes) -> None:
@@ -103,26 +123,49 @@ async def _handle(ws: Any, app: Any, raw: str | bytes) -> None:
             }))
 
 
-async def _build_app(servers: list[dict[str, Any]]) -> Any:
+async def _build_app(cfg: dict[str, Any], start_time: float) -> Any:
     """
-    Create a fastmcp ASGI app aggregating all configured backends.
+    Create a fastmcp ASGI app with:
+      - mcptunnel_health: built-in tool, always present, queries relay /health endpoint
+      - one tool set per configured backend (prefixed by server name if >1 server)
 
-    Single server: plain proxy (tool names unchanged).
-    Multiple servers: each server is imported with its name as a prefix
-    (e.g. server "crm" exposes tools as "crm_get_person", etc.).
+    Works with zero configured servers — useful for verifying the tunnel before
+    wiring up real MCP backends.
     """
-    if len(servers) == 1:
-        s = servers[0]
-        transport = StdioTransport(command=s["command"], args=s.get("args", []))
-        proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
-        return proxy.http_app(stateless_http=True)
+    servers = cfg.get("servers", [])
+    http_base = cfg["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
+    health_url = f"{http_base}/{cfg['user_id']}/health?key={cfg['key']}"
 
-    # Multiple backends: aggregate with per-server tool prefixes
-    aggregator = FastMCP("mcptunnel")
+    mcp = FastMCP("mcptunnel")
+
+    @mcp.tool(name="mcptunnel_health")
+    async def health() -> dict[str, Any]:
+        """
+        Check mcptunnel status: daemon uptime + configured servers (local view),
+        plus relay-side stats fetched from the tunnel relay.
+        """
+        local: dict[str, Any] = {
+            "status": "running",
+            "uptime_seconds": int(time.time() - start_time),
+            "version": _VERSION,
+            "hostname": socket.gethostname(),
+            "configured_servers": [s["name"] for s in servers],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                resp = await client.get(health_url)
+            relay = resp.json() if resp.status_code == 200 else {"error": resp.text}
+        except Exception as exc:
+            relay = {"error": str(exc)}
+
+        return {"daemon": local, "relay": relay}
+
+    # Import configured backend servers
+    use_prefix = len(servers) > 1
     for s in servers:
         transport = StdioTransport(command=s["command"], args=s.get("args", []))
         proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
-        # prefix= namespaces all tools: "get_person" → "crm_get_person"
-        await aggregator.import_server(proxy, prefix=s["name"])
+        # With >1 server, prefix tools to avoid collisions: "get_person" → "crm_get_person"
+        await mcp.import_server(proxy, prefix=s["name"] if use_prefix else None)
 
-    return aggregator.http_app(stateless_http=True)
+    return mcp.http_app(stateless_http=True)

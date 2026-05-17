@@ -3,16 +3,18 @@
  *
  * Lifecycle:
  *   1. Local daemon calls /{userId}/connect?key=K  →  WebSocket accepted + key stored
+ *      Daemon immediately sends {"type":"hello",...} with version/hostname/servers.
  *   2. claude.ai calls  /{userId}/mcp?key=K        →  request forwarded to daemon over WS
  *   3. Daemon sends back JSON response              →  returned to claude.ai as HTTP
+ *   4. Anyone calls     /{userId}/health?key=K      →  JSON status (daemon info + request stats)
  *
  * Auth:
  *   First daemon connection claims the slot and stores the key.
  *   All subsequent connections (daemon or HTTP) must supply the same key.
  *   Key is in the query string because claude.ai doesn't support Bearer tokens for MCP.
  *
- * Pending requests live only in memory. If the DO hibernates mid-request the
- * pending map is lost; callers get a 504. For personal/dev scale this is fine.
+ * Pending requests and stats live only in memory (reset on DO cold-start/eviction).
+ * For personal/dev scale this is acceptable.
  */
 
 export interface Env {
@@ -26,9 +28,23 @@ interface Pending {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
+/** Metadata sent by the daemon in its hello message on connect. */
+interface DaemonHello {
+  type: 'hello';
+  version: string;
+  hostname: string;
+  servers: string[];
+}
+
 export class TunnelSession implements DurableObject {
   // In-flight requests waiting for daemon response: requestId → resolve fn
   private pending = new Map<string, Pending>();
+
+  // Stats — in-memory only, resets on cold start
+  private daemonConnectedAt: number | null = null;
+  private daemonInfo: Omit<DaemonHello, 'type'> | null = null;
+  private totalRequests = 0;
+  private lastRequestAt: number | null = null;
 
   constructor(private state: DurableObjectState, _env: Env) {}
 
@@ -39,7 +55,8 @@ export class TunnelSession implements DurableObject {
     const endpoint = url.pathname.split('/').filter(Boolean).pop();
 
     if (endpoint === 'connect') return this.handleDaemonUpgrade(request, url);
-    if (endpoint === 'mcp') return this.handleMcpRequest(request, url);
+    if (endpoint === 'mcp')     return this.handleMcpRequest(request, url);
+    if (endpoint === 'health')  return this.handleHealth(request, url);
 
     return new Response('Not found', { status: 404 });
   }
@@ -67,25 +84,36 @@ export class TunnelSession implements DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** Handle a response message from the daemon. */
-  async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-    let msg: { requestId: string; status: number; headers: Record<string, string>; body: string };
+  /** Handle a message from the daemon — either a hello on connect or an MCP response. */
+  async webSocketMessage(_ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+    let msg: { type?: string; requestId?: string; status?: number; headers?: Record<string, string>; body?: string } & Partial<DaemonHello>;
     try {
       msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
     } catch {
       return; // Ignore malformed messages
     }
 
+    // Hello message: daemon identifies itself right after connecting
+    if (msg.type === 'hello') {
+      this.daemonConnectedAt = Date.now();
+      this.daemonInfo = { version: msg.version ?? '?', hostname: msg.hostname ?? '?', servers: msg.servers ?? [] };
+      return;
+    }
+
+    // Otherwise it's a response to a pending MCP request
+    if (!msg.requestId) return;
     const pending = this.pending.get(msg.requestId);
     if (!pending) return;
 
     clearTimeout(pending.timeoutId);
     this.pending.delete(msg.requestId);
-    pending.resolve(new Response(msg.body, { status: msg.status, headers: msg.headers }));
+    pending.resolve(new Response(msg.body ?? '', { status: msg.status ?? 500, headers: msg.headers ?? {} }));
   }
 
-  /** Reject all pending requests when the daemon disconnects. */
+  /** Clear daemon info and drain pending requests when the daemon disconnects. */
   async webSocketClose(_ws: WebSocket): Promise<void> {
+    this.daemonInfo = null;
+    this.daemonConnectedAt = null;
     this.drainPending('Daemon disconnected');
   }
 
@@ -130,6 +158,9 @@ export class TunnelSession implements DurableObject {
       }
     }
 
+    this.totalRequests++;
+    this.lastRequestAt = Date.now();
+
     return new Promise<Response>((resolve) => {
       const timeoutId = setTimeout(() => {
         this.pending.delete(requestId);
@@ -139,6 +170,34 @@ export class TunnelSession implements DurableObject {
       this.pending.set(requestId, { resolve, timeoutId });
       daemons[0].send(JSON.stringify({ requestId, headers, body: bodyText }));
     }).then(withCors);
+  }
+
+  // ---------- Health ----------
+
+  /** Return relay-side status: daemon connection info and request stats. */
+  private async handleHealth(request: Request, url: URL): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders() });
+    }
+
+    const key = url.searchParams.get('key') ?? '';
+    const authError = await this.checkKey(key, /* allowFirstClaim */ false);
+    if (authError) return authError;
+
+    const daemons = this.state.getWebSockets('daemon');
+    const body = JSON.stringify({
+      daemon: {
+        connected: daemons.length > 0,
+        connectedAt: this.daemonConnectedAt ? new Date(this.daemonConnectedAt).toISOString() : null,
+        info: this.daemonInfo,
+      },
+      stats: {
+        totalRequests: this.totalRequests,
+        lastRequestAt: this.lastRequestAt ? new Date(this.lastRequestAt).toISOString() : null,
+      },
+    }, null, 2);
+
+    return withCors(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
   }
 
   // ---------- Auth ----------

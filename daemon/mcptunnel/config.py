@@ -31,14 +31,17 @@ def load(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     with open(path) as f:
         cfg = json.load(f)
 
-    missing = [k for k in ("relay_url", "user_id", "key", "servers") if k not in cfg]
+    missing = [k for k in ("relay_url", "user_id", "key") if k not in cfg]
     if missing:
         raise ValueError(f"Config missing required fields: {', '.join(missing)}")
 
-    if not cfg["servers"]:
-        raise ValueError("Config must list at least one server")
+    if not cfg.get("servers"):
+        import logging
+        logging.getLogger(__name__).warning(
+            "No servers configured — only the built-in mcptunnel_health tool will be available"
+        )
 
-    for s in cfg["servers"]:
+    for s in cfg.get("servers", []):
         for k in ("name", "command"):
             if k not in s:
                 raise ValueError(f"Server entry missing '{k}': {s}")
@@ -72,14 +75,14 @@ def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         "servers": [],
     }
 
-    print("\nAdd your first MCP server.")
-    print("Example: command=uvx, args=['personal-search-mcp']")
-    name = input("  Server name: ").strip()
-    command = input("  Command: ").strip()
-    args_raw = input("  Args (space-separated, or blank): ").strip()
-    args = args_raw.split() if args_raw else []
-
-    cfg["servers"].append({"name": name, "command": command, "args": args})
+    print("\nAdd your first MCP server (or press Enter to skip — you can edit the config later).")
+    print("Example: command=uvx, args=personal-search-mcp")
+    name = input("  Server name (blank to skip): ").strip()
+    if name:
+        command = input("  Command: ").strip()
+        args_raw = input("  Args (space-separated, or blank): ").strip()
+        args = args_raw.split() if args_raw else []
+        cfg["servers"].append({"name": name, "command": command, "args": args})
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
