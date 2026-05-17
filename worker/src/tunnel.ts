@@ -10,9 +10,9 @@
  *   Daemon connect:  sha256(Authorization: Bearer <RT>)[:16] == registration_id in path
  *   MCP/health:      sha256(?key=K)[:16]               == key_id in path
  *
- * The DO holds no persistent storage. In-memory stats and daemon info reset on cold start,
- * which is acceptable at personal/dev scale. There is no cleanup alarm — a cold DO with no
- * active connection is an empty shell that costs nothing, and a daemon reconnect just works.
+ * The DO holds no persistent storage. Daemon info and stats are in-memory and reset on
+ * hibernation, which is acceptable — the WebSocket survives hibernation and MCP requests
+ * continue routing normally. A cold DO with no active connection costs nothing.
  *
  * Lifecycle:
  *   1. Daemon connects to /{registration_id}/{key_id}/connect
@@ -21,7 +21,9 @@
  *   2. claude.ai POST /{registration_id}/{key_id}/mcp?key=K
  *        → key validated via hash; request forwarded to daemon over WebSocket.
  *   3. Monitoring GET /{registration_id}/{key_id}/health?key=K
- *        → key validated; returns in-memory daemon info + request stats.
+ *        → key validated; sends health_request to daemon over WebSocket and returns
+ *          the live daemon response plus relay-side stats. If daemon doesn't respond
+ *          within 5s, returns a 504 in the daemon field.
  */
 
 interface Pending {
@@ -31,19 +33,10 @@ interface Pending {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
-interface DaemonHello {
-  type: 'hello';
-  version: string;
-  hostname: string;
-  servers: string[];
-}
-
 export class TunnelSession implements DurableObject {
   private pending = new Map<string, Pending>();
 
-  // In-memory stats — reset on cold start
-  private daemonConnectedAt: number | null = null;
-  private daemonInfo: Omit<DaemonHello, 'type'> | null = null;
+  // In-memory stats — reset on hibernation, acceptable at personal/dev scale
   private totalRequests = 0;
   private lastRequestAt: number | null = null;
 
@@ -91,9 +84,9 @@ export class TunnelSession implements DurableObject {
   }
 
   async webSocketMessage(_ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-    let msg: Partial<DaemonHello> & {
-      requestId?: string; status?: number;
-      headers?: Record<string, string>; body?: string;
+    let msg: {
+      type?: string; requestId?: string; status?: number;
+      headers?: Record<string, string>; body?: string; data?: unknown;
     };
     try {
       msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
@@ -101,14 +94,16 @@ export class TunnelSession implements DurableObject {
       return;
     }
 
-    // Hello: update in-memory daemon info (no keys stored — auth is stateless)
-    if (msg.type === 'hello') {
-      this.daemonConnectedAt = Date.now();
-      this.daemonInfo = {
-        version: msg.version ?? '?',
-        hostname: msg.hostname ?? '?',
-        servers: msg.servers ?? [],
-      };
+    // Health response: resolve the pending health_request promise with daemon's live data
+    if (msg.type === 'health_response') {
+      if (!msg.requestId) return;
+      const pending = this.pending.get(msg.requestId);
+      if (!pending) return;
+      clearTimeout(pending.timeoutId);
+      this.pending.delete(msg.requestId);
+      pending.resolve(new Response(JSON.stringify(msg.data ?? null), {
+        headers: { 'content-type': 'application/json' },
+      }));
       return;
     }
 
@@ -125,8 +120,6 @@ export class TunnelSession implements DurableObject {
   }
 
   async webSocketClose(_ws: WebSocket): Promise<void> {
-    this.daemonInfo = null;
-    this.daemonConnectedAt = null;
     this.drainPending('Daemon disconnected');
   }
 
@@ -194,14 +187,28 @@ export class TunnelSession implements DurableObject {
     if (keyError) return keyError;
 
     const daemons = this.state.getWebSockets('daemon');
+    const connected = daemons.length > 0;
+
+    // Ask the daemon for its live health data. Timeout after 5s.
+    let daemonData: unknown = null;
+    if (connected) {
+      const requestId = crypto.randomUUID();
+      const daemonResp = await new Promise<Response>((resolve) => {
+        const timeoutId = setTimeout(() => {
+          this.pending.delete(requestId);
+          resolve(new Response(JSON.stringify({ error: 'timeout' }), {
+            headers: { 'content-type': 'application/json' },
+          }));
+        }, 5_000);
+        this.pending.set(requestId, { resolve, timeoutId });
+        daemons[0].send(JSON.stringify({ type: 'health_request', requestId }));
+      });
+      try { daemonData = await daemonResp.json(); } catch { /* leave null */ }
+    }
+
     const body = JSON.stringify({
-      daemon: {
-        connected: daemons.length > 0,
-        connectedAt: this.daemonConnectedAt
-          ? new Date(this.daemonConnectedAt).toISOString()
-          : null,
-        info: this.daemonInfo,
-      },
+      connected,
+      daemon: daemonData,
       stats: {
         totalRequests: this.totalRequests,
         lastRequestAt: this.lastRequestAt

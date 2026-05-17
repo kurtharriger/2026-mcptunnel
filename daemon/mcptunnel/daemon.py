@@ -76,6 +76,16 @@ async def run(cfg: dict[str, Any]) -> None:
 
     print(f"\nTunnel MCP URL (add to claude.ai → Settings → MCP Servers):\n  {mcp_url}\n")
 
+    # Local-only health data — no relay call, used to respond to health_request from relay.
+    async def local_health() -> dict[str, Any]:
+        return {
+            "status": "running",
+            "uptime_seconds": int(time.time() - start_time),
+            "version": _VERSION,
+            "hostname": socket.gethostname(),
+            "configured_servers": [s["name"] for s in servers],
+        }
+
     # Hello carries informational fields only — key auth is stateless (hash in URL path)
     hello = json.dumps({
         "type": "hello",
@@ -100,17 +110,29 @@ async def run(cfg: dict[str, Any]) -> None:
                     await ws.send(hello)
                     logger.info("Connected. Waiting for requests.")
                     async for raw in ws:
-                        asyncio.create_task(_handle(ws, app, raw))
+                        asyncio.create_task(_handle(ws, app, raw, local_health))
             except Exception as exc:
                 logger.warning("Relay disconnected (%s). Retrying in %ds…", exc, _RECONNECT_DELAY_S)
                 await asyncio.sleep(_RECONNECT_DELAY_S)
 
 
-async def _handle(ws: Any, app: Any, raw: str | bytes) -> None:
-    """Process one MCP request forwarded from the relay and send the response back."""
+async def _handle(ws: Any, app: Any, raw: str | bytes, local_health: Any = None) -> None:
+    """Process one message from the relay: health_request or MCP request."""
     msg: dict[str, Any] = {}
     try:
         msg = json.loads(raw)
+
+        # Health ping from relay — respond with local daemon data only (no relay call,
+        # which would loop back here).
+        if msg.get("type") == "health_request":
+            data = await local_health() if local_health else {}
+            await ws.send(json.dumps({
+                "type": "health_response",
+                "requestId": msg.get("requestId", ""),
+                "data": data,
+            }))
+            return
+
         request_id = msg["requestId"]
         body = msg.get("body", "")
         headers = {
