@@ -2,9 +2,10 @@
 mcptunnel CLI entry point.
 
 Commands:
-  mcptunnel init     — interactive setup, writes ~/.mcptunnel/config.json
-  mcptunnel daemon   — start the relay daemon (default command)
-  mcptunnel url      — print the MCP URL to add to claude.ai
+  mcptunnel init          — interactive setup, writes ~/.mcptunnel/config.json
+  mcptunnel daemon        — start the relay daemon (default command)
+  mcptunnel local [PORT]  — run as a plain local HTTP MCP server (no relay, no Cloudflare)
+  mcptunnel url           — print the MCP URL to add to claude.ai
 """
 
 import argparse
@@ -37,6 +38,14 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("init", help="Interactive setup — create config file")
     sub.add_parser("daemon", help="Start the relay daemon (default)")
+    local_cmd = sub.add_parser(
+        "local",
+        help="Run as a plain local HTTP MCP server — no relay, no Cloudflare needed",
+    )
+    local_cmd.add_argument(
+        "port", nargs="?", type=int, default=3222,
+        help="Port to listen on (default: 3222)",
+    )
     sub.add_parser("url", help="Print the MCP URL to add to claude.ai")
 
     args = parser.parse_args()
@@ -72,6 +81,36 @@ def main() -> None:
 
         try:
             asyncio.run(daemon_mod.run(cfg))
+        except KeyboardInterrupt:
+            print("\nStopped.")
+
+    elif command == "local":
+        try:
+            cfg = cfg_mod.load(args.config)
+        except FileNotFoundError:
+            print(f"Config not found at {args.config}\nRun: mcptunnel init")
+            sys.exit(1)
+        except (ValueError, KeyError) as e:
+            print(f"Config error: {e}")
+            sys.exit(1)
+
+        port = args.port
+        print(f"\nRunning local MCP server on http://localhost:{port}/mcp")
+        print("No relay or Cloudflare needed — add to Claude Code .mcp.json:")
+        print(f'  {{"type": "http", "url": "http://localhost:{port}/mcp"}}\n')
+
+        async def _run_local() -> None:
+            import time
+            import uvicorn
+            app = await daemon_mod._build_app(cfg, time.time())
+            # Run uvicorn inside the app's lifespan so the session manager stays live
+            async with app.router.lifespan_context(app):
+                config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+                server = uvicorn.Server(config)
+                await server.serve()
+
+        try:
+            asyncio.run(_run_local())
         except KeyboardInterrupt:
             print("\nStopped.")
 
