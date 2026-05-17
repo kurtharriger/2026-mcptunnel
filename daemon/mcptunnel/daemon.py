@@ -3,8 +3,9 @@ WebSocket relay daemon and ASGI app builder.
 
 Tunnel relay protocol (daemon ↔ Cloudflare DO):
   Daemon → DO on connect:
-    {"type":"hello","version":"...","hostname":"...","servers":[...],"keys":["..."]}
-    Sent immediately; DO stores key list and uses it to validate MCP requests.
+    {"type":"hello","version":"...","hostname":"...","servers":[...]}
+    Sent immediately after WebSocket handshake (registration_key sent as Bearer token in upgrade headers).
+    Informational only — key auth is stateless (sha256 hash in URL path).
 
   DO → daemon (per MCP request):
     {"requestId":"uuid","headers":{...},"body":"<json or SSE string>"}
@@ -37,7 +38,7 @@ from fastmcp.client.transports.stdio import StdioTransport
 from starlette.requests import Request
 from starlette.responses import Response
 
-from .config import derive_instance_id
+from .config import derive_registration_id, derive_key_id
 
 logger = logging.getLogger(__name__)
 
@@ -52,41 +53,50 @@ async def run(cfg: dict[str, Any]) -> None:
     Connect to the tunnel relay and forward MCP requests indefinitely.
     Reconnects automatically on disconnect.
 
-    Reads cfg["tunnel"] for relay_url and registration_token.
-    Reads cfg["key"] as the MCP access key sent in the hello message.
+    Reads cfg["tunnel"] for relay_url.
+    Reads cfg["auth_key"] as the MCP access key (sent in URL, not the hello message).
     """
     tunnel = cfg["tunnel"]
     relay_url = tunnel["relay_url"]
-    registration_token = tunnel["registration_token"]
-    instance_id = derive_instance_id(registration_token)
-    key = cfg["key"]
+    registration_key = cfg["registration_key"]
+    auth_key = cfg["auth_key"]
     servers = cfg.get("servers", [])
+
+    registration_id = derive_registration_id(registration_key)
+    key_id = derive_key_id(auth_key)
 
     logger.info("Building MCP app (%d configured server(s))…", len(servers))
     start_time = time.time()
     # No key auth — requests arrive pre-authenticated by the Cloudflare DO
     app = await _build_app(cfg, start_time)
 
-    ws_url = f"{relay_url}/{instance_id}/connect?rt={registration_token}"
+    ws_url = f"{relay_url}/{registration_id}/{key_id}/connect"
     http_base = relay_url.replace("wss://", "https://").replace("ws://", "http://")
-    mcp_url = f"{http_base}/{instance_id}/mcp?key={key}"
+    mcp_url = f"{http_base}/{registration_id}/{key_id}/mcp?key={auth_key}"
 
     print(f"\nTunnel MCP URL (add to claude.ai → Settings → MCP Servers):\n  {mcp_url}\n")
 
-    # keys list in hello message lets the DO validate incoming ?key= requests
+    # Hello carries informational fields only — key auth is stateless (hash in URL path)
     hello = json.dumps({
         "type": "hello",
         "version": _VERSION,
         "hostname": socket.gethostname(),
         "servers": [s["name"] for s in servers],
-        "keys": [key],
     })
+
+    # registration_key sent as Bearer token — never appears in the URL
+    connect_headers = {"Authorization": f"Bearer {registration_key}"}
 
     async with app.router.lifespan_context(app):
         while True:
             logger.info("Connecting to relay %s …", ws_url)
             try:
-                async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                async with websockets.connect(
+                    ws_url,
+                    additional_headers=connect_headers,
+                    ping_interval=20,
+                    ping_timeout=20,
+                ) as ws:
                     await ws.send(hello)
                     logger.info("Connected. Waiting for requests.")
                     async for raw in ws:
@@ -136,6 +146,38 @@ async def _handle(ws: Any, app: Any, raw: str | bytes) -> None:
 
 # ---------- ASGI app builder ----------
 
+class _PathPrefixMiddleware:
+    """
+    Strip a fixed path prefix from incoming HTTP requests before forwarding to the inner app.
+    Requests that don't match the prefix get a 404.
+
+    Used in serve mode so the fastmcp app (which handles /mcp) receives the correct path
+    after the public /{registration_id}/{key_id} prefix is stripped.
+
+    Non-HTTP scopes (lifespan, websocket) pass through unchanged.
+    """
+
+    def __init__(self, app: Any, prefix: str) -> None:
+        self.app = app
+        self.prefix = prefix  # e.g. "/abc123def456/789abc012def"
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            path: str = scope.get("path", "")
+            if path == self.prefix or path.startswith(self.prefix + "/"):
+                new_path = path[len(self.prefix):] or "/"
+                scope = {**scope, "path": new_path, "raw_path": new_path.encode()}
+            else:
+                await send({
+                    "type": "http.response.start",
+                    "status": 404,
+                    "headers": [(b"content-type", b"text/plain")],
+                })
+                await send({"type": "http.response.body", "body": b"Not found"})
+                return
+        await self.app(scope, receive, send)
+
+
 class _KeyAuthMiddleware:
     """
     Minimal ASGI middleware that validates ?key= on all non-OPTIONS HTTP requests.
@@ -183,19 +225,15 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
     # Build health URL for the mcptunnel_health tool
     health_url: str | None = None
     if "tunnel" in cfg:
-        t = cfg["tunnel"]
-        instance_id = derive_instance_id(t["registration_token"])
-        http_base = t["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
-        health_url = f"{http_base}/{instance_id}/health?key={cfg['key']}"
+        reg_id = derive_registration_id(cfg["registration_key"])
+        key_id = derive_key_id(cfg["auth_key"])
+        http_base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
+        health_url = f"{http_base}/{reg_id}/{key_id}/health?key={cfg['auth_key']}"
 
     mcp = FastMCP("mcptunnel")
 
-    @mcp.tool(name="mcptunnel_health")
-    async def health() -> dict[str, Any]:
-        """
-        Check mcptunnel status: local daemon uptime and configured servers,
-        plus relay-side stats (daemon connected, request count) if a tunnel is configured.
-        """
+    async def _health_data() -> dict[str, Any]:
+        """Shared logic for both the MCP tool and the REST /health endpoint."""
         local: dict[str, Any] = {
             "status": "running",
             "uptime_seconds": int(time.time() - start_time),
@@ -211,11 +249,18 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
                 relay = resp.json() if resp.status_code == 200 else {"error": resp.text}
             except Exception as exc:
                 relay = {"error": str(exc)}
-
         result: dict[str, Any] = {"daemon": local}
         if relay is not None:
             result["relay"] = relay
         return result
+
+    @mcp.tool(name="mcptunnel_health")
+    async def health() -> dict[str, Any]:
+        """
+        Check mcptunnel status: local daemon uptime and configured servers,
+        plus relay-side stats (daemon connected, request count) if a tunnel is configured.
+        """
+        return await _health_data()
 
     use_prefix = len(servers) > 1
     for s in servers:
@@ -225,9 +270,28 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
 
     app = mcp.http_app(stateless_http=True)
 
-    if add_key_auth and cfg.get("key"):
-        # Wrap with a raw ASGI middleware layer; the inner app (and its lifespan) is unchanged
-        return _WrappedApp(app, _KeyAuthMiddleware(app, cfg["key"]))
+    # REST /health endpoint — same data as the mcptunnel_health MCP tool but plain JSON,
+    # useful for curl and monitoring. Auth is handled by the outer middleware in serve mode.
+    from starlette.responses import JSONResponse as _JSONResponse
+
+    async def health_view(request: Request) -> Response:
+        return _JSONResponse(await _health_data())
+
+    app.add_route("/health", health_view)
+
+    # Allow cross-origin requests so tools like MCP Inspector (localhost:6274) can reach
+    # a local serve instance (localhost:3222). Also needed for browser-based MCP clients.
+    from starlette.middleware.cors import CORSMiddleware
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+    if add_key_auth and cfg.get("auth_key"):
+        # Chain: prefix-strip → key-auth → inner fastmcp app
+        # _PathPrefixMiddleware strips /{registration_id}/{key_id} so fastmcp sees /mcp
+        # _KeyAuthMiddleware validates ?key=auth_key
+        # _WrappedApp exposes inner.router for lifespan management while routing through the chain
+        prefix = f"/{derive_registration_id(cfg['registration_key'])}/{derive_key_id(cfg['auth_key'])}"
+        outer = _PathPrefixMiddleware(_KeyAuthMiddleware(app, cfg["auth_key"]), prefix)
+        return _WrappedApp(app, outer)
 
     return app
 

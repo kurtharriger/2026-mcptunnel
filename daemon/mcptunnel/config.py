@@ -5,22 +5,29 @@ Config file lives at ~/.mcptunnel/config.json (or a path given via --config).
 Structure:
 
     {
-      "key": "<64-hex>",          # MCP access key — shared with clients, appears in URLs
-      "servers": [...],           # local MCP backends to expose
-      "serve": {                  # optional — run a local HTTP MCP server
+      "auth_key": "<64-hex>",           # MCP access key — shared with clients, appears in URLs
+      "registration_key": "<64-hex>",   # daemon ownership secret — Bearer token, never in a URL
+      "servers": [...],                 # local MCP backends to expose
+      "serve": {                        # optional — run a local HTTP MCP server
         "host": "127.0.0.1",
         "port": 3222
       },
-      "tunnel": {                 # optional — connect to a relay service
-        "relay_url": "wss://tunnel.kurtharriger.com",
-        "registration_token": "<64-hex>"  # daemon ownership secret — never in a URL
+      "tunnel": {                       # optional — connect to a relay service
+        "relay_url": "wss://tunnel.kurtharriger.com"
       }
     }
 
-Auth split:
-  key                  — in the MCP URL (?key=...), shared with clients
-  registration_token   — WebSocket connect handshake only, never in URL
-  instance_id          — derived from registration_token, appears in URL path, not secret
+Auth model:
+  auth_key          — in the MCP URL (?key=...), shared with MCP clients
+  registration_key  — WebSocket connect handshake only (Authorization: Bearer), never in URL
+  registration_id   — sha256(registration_key)[:16], first URL path segment
+  key_id            — sha256(auth_key)[:16],          second URL path segment
+
+Both path segments are public; neither reveals the underlying secret.
+
+URL format (same structure for serve and tunnel, just different host):
+  http://localhost:3222/{registration_id}/{key_id}/mcp?key=<auth_key>
+  https://tunnel.example.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 """
 
 import hashlib
@@ -36,15 +43,25 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONFIG_PATH = Path.home() / ".mcptunnel" / "config.json"
 
 
-def derive_instance_id(registration_token: str) -> str:
+def derive_registration_id(registration_key: str) -> str:
     """
-    Derive the stable public DO routing ID from the registration token.
+    Derive the public routing ID from the registration key.
 
-    This is the path segment in the relay URL (/{instance_id}/mcp).
-    It is public (appears in URLs) but doesn't expose the token — knowing
-    the hash gives no advantage to an attacker who lacks the full token.
+    First path segment: /{registration_id}/{key_id}/mcp
+    Public in URLs but doesn't expose the registration_key — SHA-256 is one-way.
     """
-    return hashlib.sha256(registration_token.encode()).hexdigest()[:16]
+    return hashlib.sha256(registration_key.encode()).hexdigest()[:16]
+
+
+def derive_key_id(auth_key: str) -> str:
+    """
+    Derive the public key identifier from the auth key.
+
+    Second path segment: /{registration_id}/{key_id}/mcp
+    Allows the worker to validate ?key=K statelessly (sha256(K)[:16] == key_id)
+    without storing any key set.
+    """
+    return hashlib.sha256(auth_key.encode()).hexdigest()[:16]
 
 
 def load(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -52,14 +69,13 @@ def load(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     with open(path) as f:
         cfg = json.load(f)
 
-    if "key" not in cfg:
-        raise ValueError("Config missing required field: key")
+    for field in ("auth_key", "registration_key"):
+        if field not in cfg:
+            raise ValueError(f"Config missing required field: {field}")
 
     if "tunnel" in cfg:
-        t = cfg["tunnel"]
-        missing = [k for k in ("relay_url", "registration_token") if k not in t]
-        if missing:
-            raise ValueError(f"tunnel config missing required fields: {', '.join(missing)}")
+        if "relay_url" not in cfg["tunnel"]:
+            raise ValueError("tunnel config missing required field: relay_url")
 
     if "serve" in cfg:
         cfg["serve"].setdefault("host", "127.0.0.1")
@@ -80,14 +96,17 @@ def load(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
 
 def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     """
-    Interactive setup — generates key + registration_token, prompts for serve/tunnel config.
+    Interactive setup — generates auth_key + registration_key, prompts for serve/tunnel config.
     Writes config to disk and prints the resulting URLs. Returns the written config.
     """
     if path.exists():
         raise FileExistsError(f"Config already exists at {path}")
 
-    key = secrets.token_hex(32)
-    cfg: dict[str, Any] = {"key": key, "servers": []}
+    cfg: dict[str, Any] = {
+        "auth_key": secrets.token_hex(32),
+        "registration_key": secrets.token_hex(32),
+        "servers": [],
+    }
 
     # --- Serve ---
     print("\nLocal HTTP server (Claude Code, Cursor, Codex on this machine or LAN/tailscale):")
@@ -105,7 +124,6 @@ def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         relay_url_input = input("  Relay URL [wss://tunnel.kurtharriger.com]: ").strip()
         cfg["tunnel"] = {
             "relay_url": relay_url_input or "wss://tunnel.kurtharriger.com",
-            "registration_token": secrets.token_hex(32),
         }
 
     # --- Servers ---
@@ -123,7 +141,7 @@ def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2)
-    os.chmod(path, 0o600)  # key and registration_token are sensitive
+    os.chmod(path, 0o600)  # auth_key and registration_key are sensitive
 
     print(f"\nConfig written to {path}")
     print_urls(cfg)
@@ -132,17 +150,20 @@ def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
 
 def print_urls(cfg: dict[str, Any]) -> None:
     """Print all configured MCP URLs."""
+    reg_id = derive_registration_id(cfg["registration_key"])
+    key_id = derive_key_id(cfg["auth_key"])
+    path = f"/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
+
     if "serve" in cfg:
         s = cfg["serve"]
         host = s.get("host", "127.0.0.1")
         port = s.get("port", 3222)
         display = "localhost" if host == "127.0.0.1" else host
         print(f"\nLocal MCP URL (Claude Code / Cursor / Codex):")
-        print(f"  http://{display}:{port}/mcp?key={cfg['key']}")
+        print(f"  http://{display}:{port}{path}")
 
     if "tunnel" in cfg:
         t = cfg["tunnel"]
-        instance_id = derive_instance_id(t["registration_token"])
         http_base = t["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
         print(f"\nRemote MCP URL (claude.ai / chatgpt):")
-        print(f"  {http_base}/{instance_id}/mcp?key={cfg['key']}")
+        print(f"  {http_base}{path}")

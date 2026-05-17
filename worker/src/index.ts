@@ -1,12 +1,13 @@
 /**
  * Cloudflare Worker entry point for mcptunnel.
  *
- * Routes /{instanceId}/mcp?key=K       → TunnelSession DO  (MCP requests from clients)
- * Routes /{instanceId}/connect?rt=RT   → TunnelSession DO  (WebSocket from local daemon)
- * Routes /{instanceId}/health?key=K    → TunnelSession DO  (status endpoint)
+ * Routes /{registrationId}/{keyId}/mcp?key=K    → TunnelSession DO  (MCP requests from clients)
+ * Routes /{registrationId}/{keyId}/connect       → TunnelSession DO  (WebSocket from local daemon)
+ * Routes /{registrationId}/{keyId}/health?key=K  → TunnelSession DO  (status endpoint)
  *
- * instance_id = sha256(registration_token).slice(0, 16) — computed by the daemon,
- * public in URLs, does not expose the registration_token.
+ * registration_id = sha256(registration_key)[:16] — first path segment, computed by daemon
+ * key_id          = sha256(auth_key)[:16]          — second path segment, computed by daemon
+ * Both are public in URLs; neither exposes the underlying secrets.
  */
 
 import { TunnelSession } from './tunnel';
@@ -21,15 +22,15 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const parts = url.pathname.replace(/^\/+/, '').split('/');
-    const [instanceId, endpoint] = parts;
+    const [registrationId, keyId, endpoint] = parts;
 
-    if (!instanceId || !endpoint) {
+    if (!registrationId || !keyId || !endpoint) {
       return new Response(
         'mcptunnel\n\n' +
         'Endpoints:\n' +
-        '  /{instanceId}/mcp?key=K       – MCP endpoint (add to claude.ai)\n' +
-        '  /{instanceId}/connect?rt=RT   – daemon WebSocket (run: mcptunnel daemon)\n' +
-        '  /{instanceId}/health?key=K    – status: daemon connected, key set, request stats\n',
+        '  /{registrationId}/{keyId}/mcp?key=K    – MCP endpoint (add to claude.ai)\n' +
+        '  /{registrationId}/{keyId}/connect       – daemon WebSocket (run: mcptunnel daemon)\n' +
+        '  /{registrationId}/{keyId}/health?key=K  – status: daemon connected, request stats\n',
         { status: 400, headers: { 'Content-Type': 'text/plain' } }
       );
     }
@@ -38,7 +39,7 @@ export default {
       return new Response('Not found', { status: 404 });
     }
 
-    const id = env.SESSIONS.idFromName(instanceId);
+    const id = env.SESSIONS.idFromName(registrationId);
     const stub = env.SESSIONS.get(id);
     return stub.fetch(request);
   },

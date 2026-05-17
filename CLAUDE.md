@@ -25,11 +25,12 @@ The relay pattern means **no open ports, no DNS setup, works through NAT/firewal
 
 ---
 
-## Config shape (target — not all implemented yet)
+## Config shape
 
 ```json
 {
-  "key": "abc123...",
+  "auth_key": "abc123...",
+  "registration_key": "xyz...",
   "servers": [
     { "name": "crm", "command": "uv", "args": ["run", "crm"] }
   ],
@@ -38,9 +39,7 @@ The relay pattern means **no open ports, no DNS setup, works through NAT/firewal
     "port": 3222
   },
   "tunnel": {
-    "relay_url": "wss://tunnel.kurtharriger.com",
-    "instance_id": "a3f8b2c1...",
-    "registration_token": "xyz..."
+    "relay_url": "wss://tunnel.kurtharriger.com"
   }
 }
 ```
@@ -49,11 +48,21 @@ The relay pattern means **no open ports, no DNS setup, works through NAT/firewal
 
 | Field | Where it goes | Purpose |
 |---|---|---|
-| `key` | In the MCP URL (`?key=K`) | Routing + MCP call auth; shared with clients |
-| `tunnel.registration_token` | Local config only, WebSocket connect handshake | Daemon ownership auth; never in a URL |
-| `tunnel.instance_id` | In the URL path (`/{instance_id}/mcp`) | Stable DO routing ID; public, not secret |
+| `auth_key` | In the MCP URL (`?key=K`) | MCP call auth; shared with clients |
+| `registration_key` | Top-level, local config only; WebSocket upgrade `Authorization: Bearer` header | Daemon ownership auth; never in a URL |
 
-`instance_id` is derived: `sha256(registration_token).slice(0, 16)`. It can be computed rather than stored, but storing it makes it visible and avoids recomputing.
+**Derived path segments (both public, neither reveals its secret):**
+
+| Derived value | Formula | URL position |
+|---|---|---|
+| `registration_id` | `sha256(registration_key)[:16]` | First path segment `/{registration_id}/...` |
+| `key_id` | `sha256(auth_key)[:16]` | Second path segment `/{registration_id}/{key_id}/...` |
+
+**Full URL (same structure for both serve and tunnel, just different host):**
+```
+http://localhost:3222/{registration_id}/{key_id}/mcp?key=<auth_key>
+https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
+```
 
 `serve` and `tunnel` are **orthogonal and both optional**:
 - `serve` only → local HTTP MCP server (Claude Code, Cursor, ngrok/cloudflared, tailscale)
@@ -64,55 +73,48 @@ The relay pattern means **no open ports, no DNS setup, works through NAT/firewal
 
 ## Auth model
 
-### Two-layer auth (why)
+### Two-layer, stateless auth
 
-A single key-in-URL model has a slot-theft problem: if the key leaks from a URL (browser history, shared screenshot, claude.ai config) an attacker can impersonate your daemon and intercept claude.ai traffic.
+- **`auth_key`** — validates MCP HTTP requests. In URL as `?key=K`. Shared with clients.
+- **`registration_key`** — validates daemon WebSocket connects. Sent as `Authorization: Bearer <RT>` on the WebSocket upgrade — never in a URL.
 
-Solution: separate the *routing/call key* (in URL, semi-public) from the *daemon ownership token* (local file only):
+Worker validation is **fully stateless** — no credentials stored in the DO:
+- MCP/health: `sha256(?key=K)[:16] == key_id` from path
+- Daemon connect: `sha256(Bearer token)[:16] == registration_id` from path
 
-- **`key`** — validates MCP HTTP requests. In URL, visible.
-- **`registration_token`** — validates daemon WebSocket connects. Never in URL.
+If the full MCP URL leaks (logs, browser history, screenshot): attacker can call your MCP tools, but **cannot impersonate your daemon** — they have `auth_key` and `key_id`, but not `registration_key`.
 
-DO behavior:
-- First daemon connect: store `hash(RT)`. If RT present and matches → accept. If wrong RT → reject.
-- MCP requests: validate `key` only. No RT needed.
-- Key leaks → attacker can call your tools, but **cannot steal the tunnel slot**.
+### auth_key in URL (not Bearer)
 
-### Key in URL (not Bearer)
+claude.ai and chatgpt do not support `Authorization: Bearer` headers when configuring MCP servers. The auth key must be in the query string. This is a current ecosystem limitation.
 
-claude.ai and chatgpt do not support `Authorization: Bearer` headers when configuring MCP servers. The key must be in the query string. This is a current ecosystem limitation.
+The `registration_key` *is* sent as a Bearer token because it goes on the WebSocket upgrade (a server-to-relay connection, not a client-configured URL).
 
-### Multiple keys (deferred)
+### DO storage: none
 
-Structure is designed to support named keys per-client (e.g. `"claude-ai"`, `"chatgpt"`) for independent rotation, but current config only has a single `key`. When multiple keys are needed, the most pragmatic option is running separate daemon instances (separate configs, same or different instance_ids). Keys live at the top level of config, independent of transport — the same key works for both `serve` and `tunnel`.
+Auth is stateless so there's nothing to store or clean up. A cold DO with no active connection is an empty shell. No 30-day alarm needed — if you want to reset a slot, generate new keys.
 
 ---
 
 ## DO routing
 
-With multiple named keys mapping to one DO, `idFromName(key)` breaks — different keys would route to different DOs. Solution: route by `instance_id` instead.
-
 ```
-Worker: idFromName(instance_id)  →  TunnelSession DO
+Worker: idFromName(registration_id)  →  TunnelSession DO
 ```
 
-The DO stores the valid key set (synced from daemon hello message) and validates incoming `?key=K` against that set.
-
-### DO expiry (30-day alarm)
-
-On daemon disconnect → set DO alarm for +30 days.  
-On daemon reconnect → cancel alarm.  
-On alarm fire → `storage.deleteAll()` — slot is free.
-
-This handles key rotation cleanly: generate new key+RT pair, run `mcptunnel tunnel register`, old DO expires in 30 days. No manual cleanup.
+`registration_id = sha256(registration_key)[:16]` is the stable routing ID. The DO validates auth statelessly on every request — no stored key set, no stored RT hash.
 
 ---
 
 ## WebSocket protocol (daemon ↔ DO)
 
 ```
+Daemon WebSocket upgrade:
+  Authorization: Bearer <registration_key>   ← never in URL
+
 Daemon → DO on connect:
-  { "type": "hello", "version": "0.1.0", "hostname": "...", "servers": ["crm", ...], "keys": [...] }
+  { "type": "hello", "version": "0.1.0", "hostname": "...", "servers": ["crm", ...] }
+  Informational only — no keys; auth is stateless.
 
 DO → Daemon (per MCP request):
   { "requestId": "uuid", "headers": { ... }, "body": "<json string>" }
@@ -193,20 +195,20 @@ Current MCP ecosystem (claude.ai, chatgpt custom GPTs) does not support `Authori
 |---|---|
 | Worker: WebSocket relay + DO | ✅ |
 | Worker: health endpoint | ✅ |
-| Worker: instance_id routing (was userId) | ✅ |
-| Worker: RT validation for daemon connect | ✅ |
-| Worker: key-set auth from hello message | ✅ |
-| Worker: 30-day alarm on disconnect | ✅ |
+| Worker: stateless auth (hash comparison, no stored credentials) | ✅ |
+| Worker: RT via Authorization header (not URL) | ✅ |
+| Worker: two-segment path routing (registration_id / key_id) | ✅ |
 | Daemon: WebSocket relay loop + reconnect | ✅ |
-| Daemon: hello message with keys array | ✅ |
+| Daemon: RT in Authorization: Bearer header | ✅ |
+| Daemon: informational-only hello (no keys array) | ✅ |
 | Daemon: mcptunnel_health built-in tool | ✅ |
 | Daemon: serve command (local HTTP + key auth) | ✅ |
 | Daemon: daemon command (tunnel only) | ✅ |
 | Daemon: start command (serve + tunnel) | ✅ |
 | Daemon: check command | ✅ |
-| Config: key at top level | ✅ |
+| Config: auth_key at top level | ✅ |
 | Config: serve + tunnel sections | ✅ |
-| Config: registration_token in tunnel | ✅ |
-| Config: instance_id derived from RT | ✅ |
+| Config: registration_key in tunnel | ✅ |
+| Config: registration_id + key_id derived from secrets | ✅ |
 | Config: ephemeral key for serve without config | ✅ |
 | Daemon: tunnel register command | ❌ (edit config manually for now) |

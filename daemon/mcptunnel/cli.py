@@ -87,19 +87,26 @@ def main() -> None:
 
     # --- serve: local HTTP only ---
     elif command == "serve":
-        cfg = _load_or_exit(args.config, allow_missing=True)
-        if cfg is None:
-            # No config — ephemeral session with a random key
-            import secrets
-            key = secrets.token_hex(32)
-            cfg = {"key": key, "servers": []}
-            print("\nNo config found — starting ephemeral session (key will not be saved).")
+        import secrets as _secrets
+        try:
+            cfg = cfg_mod.load(args.config)
+        except FileNotFoundError:
+            cfg = {"auth_key": _secrets.token_hex(32), "registration_key": _secrets.token_hex(32), "servers": []}
+            print("\nNo config found — starting ephemeral session (keys will not be saved).")
+        except (ValueError, KeyError) as e:
+            print(f"Config error: {e}")
+            print(f"Fix {args.config} or delete it to start an ephemeral session.")
+            sys.exit(1)
         serve_cfg = cfg.get("serve", {})
         host = getattr(args, "host", None) or serve_cfg.get("host", "127.0.0.1")
         port = getattr(args, "port", None) or serve_cfg.get("port", 3222)
         display = "localhost" if host == "127.0.0.1" else host
-        print(f"\nLocal MCP server: http://{display}:{port}/mcp?key={cfg['key']}")
-        print(f'Add to .mcp.json: {{"type":"http","url":"http://{display}:{port}/mcp?key={cfg["key"]}"}}\n')
+        from .config import derive_registration_id, derive_key_id
+        reg_id = derive_registration_id(cfg["registration_key"])
+        key_id = derive_key_id(cfg["auth_key"])
+        mcp_url = f"http://{display}:{port}/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
+        print(f"\nLocal MCP server: {mcp_url}")
+        print(f'Add to .mcp.json: {{"type":"http","url":"{mcp_url}"}}\n')
         try:
             asyncio.run(_run_serve(cfg, host, port))
         except KeyboardInterrupt:
@@ -154,28 +161,31 @@ async def _run_serve(cfg: dict, host: str, port: int, start_time: float | None =
         start_time = time.time()
     # add_key_auth=True so requests need ?key=... — important for network/tailscale exposure
     app = await daemon_mod.build_app(cfg, start_time, add_key_auth=True)
-    async with app.router.lifespan_context(app):
-        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
-        server = uvicorn.Server(config)
-        await server.serve()
+    # Let uvicorn manage the lifespan — do NOT call lifespan_context manually here.
+    # The lifespan scope flows: uvicorn → _WrappedApp → _KeyAuthMiddleware → inner fastmcp app.
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    await server.serve()
 
 
 async def _run_check(cfg: dict) -> None:
     """Build the app, list available tools, and exit."""
     import httpx, json as _json
 
+    from .config import derive_registration_id, derive_key_id
+    reg_id = derive_registration_id(cfg["registration_key"])
+    key_id = derive_key_id(cfg["auth_key"])
+    path = f"/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
+
     print("\nChecking mcptunnel config…")
     if "serve" in cfg:
         s = cfg["serve"]
         host = s.get("host", "127.0.0.1")
         display = "localhost" if host == "127.0.0.1" else host
-        print(f"  serve:  http://{display}:{s.get('port', 3222)}/mcp?key={cfg['key']}")
+        print(f"  serve:  http://{display}:{s.get('port', 3222)}{path}")
     if "tunnel" in cfg:
-        from .config import derive_instance_id
-        t = cfg["tunnel"]
-        iid = derive_instance_id(t["registration_token"])
-        base = t["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
-        print(f"  tunnel: {base}/{iid}/mcp?key={cfg['key']}")
+        base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
+        print(f"  tunnel: {base}{path}")
 
     print("\nStarting MCP app…")
     app = await daemon_mod.build_app(cfg, time.time())

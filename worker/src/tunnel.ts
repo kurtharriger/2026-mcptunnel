@@ -1,27 +1,27 @@
 /**
- * TunnelSession Durable Object — one instance per instance_id.
+ * TunnelSession Durable Object — one instance per registration_id.
  *
- * instance_id = sha256(registration_token).slice(0, 16)
- * It is public (appears in URLs) but doesn't expose the registration_token.
+ * URL structure: /{registration_id}/{key_id}/{endpoint}
+ *
+ *   registration_id = sha256(registration_key)[:16]  — first path segment, routes to this DO
+ *   key_id          = sha256(auth_key)[:16]           — second path segment, MCP request auth
+ *
+ * Auth is fully stateless — no credentials stored in the DO:
+ *   Daemon connect:  sha256(Authorization: Bearer <RT>)[:16] == registration_id in path
+ *   MCP/health:      sha256(?key=K)[:16]               == key_id in path
+ *
+ * The DO holds no persistent storage. In-memory stats and daemon info reset on cold start,
+ * which is acceptable at personal/dev scale. There is no cleanup alarm — a cold DO with no
+ * active connection is an empty shell that costs nothing, and a daemon reconnect just works.
  *
  * Lifecycle:
- *   1. Daemon calls  /{instance_id}/connect?rt=RT
- *        → RT validated against stored hash; WebSocket accepted.
- *        → Daemon sends hello: {type:"hello", keys:[...], servers:[...], ...}
- *        → DO stores key set persistently for MCP request validation.
- *   2. claude.ai    /{instance_id}/mcp?key=K
- *        → key validated against stored key set; request forwarded to daemon.
- *   3. Monitoring   /{instance_id}/health?key=K
- *        → key validated; returns daemon info + request stats.
- *   4. Daemon disconnects → 30-day expiry alarm set.
- *      Daemon reconnects → alarm cancelled.
- *      Alarm fires       → storage.deleteAll() (slot freed, key set cleared).
- *
- * Auth split:
- *   registration_token  — daemon connect only (?rt=RT), never in MCP URL
- *   key                 — MCP/health requests (?key=K), shared with clients
- *
- * Pending requests and in-memory stats reset on DO cold start (acceptable at dev scale).
+ *   1. Daemon connects to /{registration_id}/{key_id}/connect
+ *        → RT validated via hash; WebSocket accepted.
+ *        → Daemon sends hello: {type:"hello", version, hostname, servers}
+ *   2. claude.ai POST /{registration_id}/{key_id}/mcp?key=K
+ *        → key validated via hash; request forwarded to daemon over WebSocket.
+ *   3. Monitoring GET /{registration_id}/{key_id}/health?key=K
+ *        → key validated; returns in-memory daemon info + request stats.
  */
 
 export interface Env {
@@ -34,14 +34,12 @@ interface Pending {
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
-const EXPIRY_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 interface DaemonHello {
   type: 'hello';
   version: string;
   hostname: string;
   servers: string[];
-  keys: string[];
 }
 
 export class TunnelSession implements DurableObject {
@@ -59,37 +57,33 @@ export class TunnelSession implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const endpoint = url.pathname.split('/').filter(Boolean).pop();
+    const parts = url.pathname.split('/').filter(Boolean);
+    // Expected path: [registrationId, keyId, endpoint]
+    const registrationId = parts[0] ?? '';
+    const keyId = parts[1] ?? '';
+    const endpoint = parts[2] ?? '';
 
-    if (endpoint === 'connect') return this.handleDaemonUpgrade(request, url);
-    if (endpoint === 'mcp')     return this.handleMcpRequest(request, url);
-    if (endpoint === 'health')  return this.handleHealth(request, url);
+    if (endpoint === 'connect') return this.handleDaemonUpgrade(request, registrationId);
+    if (endpoint === 'mcp')     return this.handleMcpRequest(request, url, keyId);
+    if (endpoint === 'health')  return this.handleHealth(request, url, keyId);
 
     return new Response('Not found', { status: 404 });
   }
 
-  // ---------- DO alarm (slot expiry) ----------
-
-  async alarm(): Promise<void> {
-    // Daemon hasn't reconnected in 30 days — free the slot
-    await this.state.storage.deleteAll();
-  }
-
   // ---------- Daemon WebSocket ----------
 
-  /** Validate registration token and accept the daemon WebSocket connection. */
-  private async handleDaemonUpgrade(request: Request, url: URL): Promise<Response> {
+  /** Validate registration token from Authorization header and accept the daemon WebSocket. */
+  private async handleDaemonUpgrade(request: Request, registrationId: string): Promise<Response> {
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('Expected WebSocket upgrade', { status: 426 });
     }
 
-    const rt = url.searchParams.get('rt') ?? '';
-    const rtError = await this.checkRegistrationToken(rt);
+    const authHeader = request.headers.get('Authorization') ?? '';
+    const rt = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const rtError = await this.checkRegistrationToken(rt, registrationId);
     if (rtError) return rtError;
 
-    // Cancel any pending expiry alarm — daemon is back
-    await this.state.storage.deleteAlarm();
-
+    // Disconnect any existing daemon — new connection takes over
     for (const ws of this.state.getWebSockets('daemon')) {
       ws.close(1000, 'Replaced by new connection');
     }
@@ -111,23 +105,18 @@ export class TunnelSession implements DurableObject {
       return;
     }
 
-    // Hello: update in-memory daemon info and persist key set
+    // Hello: update in-memory daemon info (no keys stored — auth is stateless)
     if (msg.type === 'hello') {
       this.daemonConnectedAt = Date.now();
       this.daemonInfo = {
         version: msg.version ?? '?',
         hostname: msg.hostname ?? '?',
         servers: msg.servers ?? [],
-        keys: msg.keys ?? [],
       };
-      // Persist key set so MCP requests can be validated even during brief disconnects
-      if (msg.keys?.length) {
-        await this.state.storage.put('keys', msg.keys);
-      }
       return;
     }
 
-    // MCP response
+    // MCP response from daemon
     if (!msg.requestId) return;
     const pending = this.pending.get(msg.requestId);
     if (!pending) return;
@@ -143,13 +132,10 @@ export class TunnelSession implements DurableObject {
     this.daemonInfo = null;
     this.daemonConnectedAt = null;
     this.drainPending('Daemon disconnected');
-    // Start 30-day expiry countdown
-    await this.state.storage.setAlarm(Date.now() + EXPIRY_MS);
   }
 
   async webSocketError(_ws: WebSocket): Promise<void> {
     this.drainPending('Daemon connection error');
-    await this.state.storage.setAlarm(Date.now() + EXPIRY_MS);
   }
 
   private drainPending(reason: string): void {
@@ -162,13 +148,13 @@ export class TunnelSession implements DurableObject {
 
   // ---------- MCP HTTP request ----------
 
-  private async handleMcpRequest(request: Request, url: URL): Promise<Response> {
+  private async handleMcpRequest(request: Request, url: URL, keyId: string): Promise<Response> {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
 
     const key = url.searchParams.get('key') ?? '';
-    const keyError = await this.validateKey(key);
+    const keyError = await this.validateKey(key, keyId);
     if (keyError) return keyError;
 
     const daemons = this.state.getWebSockets('daemon');
@@ -202,13 +188,13 @@ export class TunnelSession implements DurableObject {
 
   // ---------- Health ----------
 
-  private async handleHealth(request: Request, url: URL): Promise<Response> {
+  private async handleHealth(request: Request, url: URL, keyId: string): Promise<Response> {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
 
     const key = url.searchParams.get('key') ?? '';
-    const keyError = await this.validateKey(key);
+    const keyError = await this.validateKey(key, keyId);
     if (keyError) return keyError;
 
     const daemons = this.state.getWebSockets('daemon');
@@ -231,43 +217,27 @@ export class TunnelSession implements DurableObject {
     return withCors(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
   }
 
-  // ---------- Auth ----------
+  // ---------- Auth (stateless) ----------
 
   /**
-   * Validate the registration token for a daemon connect request.
-   * First connect: store hash(RT) and accept.
-   * Subsequent connects: compare against stored hash.
+   * Validate daemon registration token: sha256(rt)[:16] must equal registrationId from path.
+   * RT is sent as "Authorization: Bearer <RT>" — never appears in a URL.
    */
-  private async checkRegistrationToken(rt: string): Promise<Response | null> {
-    if (!rt) return new Response('Missing registration token (rt)', { status: 401 });
-
-    const storedHash = await this.state.storage.get<string>('rt_hash');
-    if (!storedHash) {
-      // First registration — claim the slot
-      await this.state.storage.put('rt_hash', await sha256hex(rt));
-      return null;
-    }
-
-    if (storedHash !== await sha256hex(rt)) {
+  private async checkRegistrationToken(rt: string, registrationId: string): Promise<Response | null> {
+    if (!rt) return new Response('Missing registration token (Authorization: Bearer <RT>)', { status: 401 });
+    if ((await sha256hex(rt)).slice(0, 16) !== registrationId) {
       return new Response('Invalid registration token', { status: 403 });
     }
     return null;
   }
 
   /**
-   * Validate an MCP access key against the stored key set.
-   * The key set is persisted by the daemon's hello message.
+   * Validate MCP access key: sha256(key)[:16] must equal keyId from path.
+   * Stateless — no stored key set; the hash relationship is the auth.
    */
-  private async validateKey(key: string): Promise<Response | null> {
+  private async validateKey(key: string, keyId: string): Promise<Response | null> {
     if (!key) return new Response('Missing key', { status: 401 });
-
-    const keys = await this.state.storage.get<string[]>('keys');
-    if (!keys?.length) {
-      // No keys stored yet — daemon hasn't connected and sent hello
-      return new Response('Unauthorized — daemon has not registered keys yet', { status: 401 });
-    }
-
-    if (!keys.includes(key)) {
+    if ((await sha256hex(key)).slice(0, 16) !== keyId) {
       return new Response('Invalid key', { status: 403 });
     }
     return null;
