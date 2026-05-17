@@ -25,6 +25,7 @@ import httpx
 import websockets
 from fastmcp import FastMCP
 from fastmcp.client import Client
+from fastmcp.client.transports.stdio import StdioTransport
 
 logger = logging.getLogger(__name__)
 
@@ -107,21 +108,21 @@ async def _build_app(servers: list[dict[str, Any]]) -> Any:
     Create a fastmcp ASGI app aggregating all configured backends.
 
     Single server: plain proxy (tool names unchanged).
-    Multiple servers: tools merged via import_server (no namespacing in v1 —
-    add mount() with prefixes if you hit tool-name collisions).
+    Multiple servers: each server is imported with its name as a prefix
+    (e.g. server "crm" exposes tools as "crm_get_person", etc.).
     """
     if len(servers) == 1:
         s = servers[0]
-        client = Client(f"{s['command']} {' '.join(s.get('args', []))}")
-        proxy = FastMCP.as_proxy(client, name=s["name"])
+        transport = StdioTransport(command=s["command"], args=s.get("args", []))
+        proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
         return proxy.http_app(stateless_http=True)
 
-    # Multiple backends: aggregate into one FastMCP server
+    # Multiple backends: aggregate with per-server tool prefixes
     aggregator = FastMCP("mcptunnel")
     for s in servers:
-        client = Client(f"{s['command']} {' '.join(s.get('args', []))}")
-        proxy = FastMCP.as_proxy(client, name=s["name"])
-        # import_server merges all tools/resources/prompts from proxy into aggregator
-        await aggregator.import_server(proxy)
+        transport = StdioTransport(command=s["command"], args=s.get("args", []))
+        proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
+        # prefix= namespaces all tools: "get_person" → "crm_get_person"
+        await aggregator.import_server(proxy, prefix=s["name"])
 
     return aggregator.http_app(stateless_http=True)
