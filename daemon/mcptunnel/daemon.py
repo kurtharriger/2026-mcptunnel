@@ -1,20 +1,24 @@
 """
-WebSocket relay daemon.
+WebSocket relay daemon and ASGI app builder.
 
-Connects to the tunnel relay (Cloudflare Worker + Durable Object) and forwards
-MCP requests to locally running MCP servers.
+Tunnel relay protocol (daemon ↔ Cloudflare DO):
+  Daemon → DO on connect:
+    {"type":"hello","version":"...","hostname":"...","servers":[...],"keys":["..."]}
+    Sent immediately; DO stores key list and uses it to validate MCP requests.
 
-Protocol over the relay WebSocket:
-  Daemon → relay: {"type":"hello","version":"...","hostname":"...","servers":[...]}
-    Sent immediately on connect so the relay can report daemon info via /health.
+  DO → daemon (per MCP request):
+    {"requestId":"uuid","headers":{...},"body":"<json or SSE string>"}
 
-  Relay → daemon: {"requestId": "uuid", "headers": {...}, "body": "<json string>"}
-  Daemon → relay: {"requestId": "uuid", "status": 200, "headers": {...}, "body": "<json string>"}
+  Daemon → DO (response):
+    {"requestId":"uuid","status":200,"headers":{...},"body":"<json or SSE string>"}
 
-The daemon builds a fastmcp server from configured backends plus a built-in
-mcptunnel_health tool, then calls it via httpx ASGITransport — no port binding needed.
+_build_app() creates the fastmcp ASGI app used by both serve and tunnel modes.
+Key auth middleware (for serve mode) is applied by the caller, not here, so tunnel
+mode can use the unwrapped app for unauthenticated internal ASGI calls.
 
-servers config can be empty; you still get the mcptunnel_health tool to verify the tunnel.
+Important: the ASGI app must be used inside app.router.lifespan_context(app) before
+any requests are processed — the StreamableHTTPSessionManager task group is only
+initialised during lifespan startup.
 """
 
 import asyncio
@@ -30,6 +34,10 @@ import websockets
 from fastmcp import FastMCP
 from fastmcp.client import Client
 from fastmcp.client.transports.stdio import StdioTransport
+from starlette.requests import Request
+from starlette.responses import Response
+
+from .config import derive_instance_id
 
 logger = logging.getLogger(__name__)
 
@@ -37,38 +45,43 @@ _RECONNECT_DELAY_S = 5
 _VERSION = "0.1.0"
 
 
+# ---------- Tunnel relay ----------
+
 async def run(cfg: dict[str, Any]) -> None:
     """
-    Start the tunnel daemon. Reconnects automatically on disconnect.
+    Connect to the tunnel relay and forward MCP requests indefinitely.
+    Reconnects automatically on disconnect.
 
-    cfg keys used: relay_url, user_id, key, servers
+    Reads cfg["tunnel"] for relay_url and registration_token.
+    Reads cfg["key"] as the MCP access key sent in the hello message.
     """
-    relay_url = cfg["relay_url"]
-    user_id = cfg["user_id"]
+    tunnel = cfg["tunnel"]
+    relay_url = tunnel["relay_url"]
+    registration_token = tunnel["registration_token"]
+    instance_id = derive_instance_id(registration_token)
     key = cfg["key"]
     servers = cfg.get("servers", [])
 
-    logger.info("Building MCP app (%d configured server(s) + built-in health tool)…", len(servers))
+    logger.info("Building MCP app (%d configured server(s))…", len(servers))
     start_time = time.time()
+    # No key auth — requests arrive pre-authenticated by the Cloudflare DO
     app = await _build_app(cfg, start_time)
 
-    ws_url = f"{relay_url}/{user_id}/connect?key={key}"
+    ws_url = f"{relay_url}/{instance_id}/connect?rt={registration_token}"
     http_base = relay_url.replace("wss://", "https://").replace("ws://", "http://")
-    mcp_url = f"{http_base}/{user_id}/mcp?key={key}"
+    mcp_url = f"{http_base}/{instance_id}/mcp?key={key}"
 
-    print(f"\nAdd to claude.ai → Settings → MCP Servers:\n  {mcp_url}\n")
+    print(f"\nTunnel MCP URL (add to claude.ai → Settings → MCP Servers):\n  {mcp_url}\n")
 
+    # keys list in hello message lets the DO validate incoming ?key= requests
     hello = json.dumps({
         "type": "hello",
         "version": _VERSION,
         "hostname": socket.gethostname(),
         "servers": [s["name"] for s in servers],
+        "keys": [key],
     })
 
-    # The fastmcp ASGI app requires its lifespan to be active before handling
-    # requests — it initialises the StreamableHTTPSessionManager task group on
-    # startup.  We wrap the entire relay loop inside that context so the app
-    # stays live for the daemon's lifetime.
     async with app.router.lifespan_context(app):
         while True:
             logger.info("Connecting to relay %s …", ws_url)
@@ -84,7 +97,7 @@ async def run(cfg: dict[str, Any]) -> None:
 
 
 async def _handle(ws: Any, app: Any, raw: str | bytes) -> None:
-    """Process one MCP request and send the response back to the relay."""
+    """Process one MCP request forwarded from the relay and send the response back."""
     msg: dict[str, Any] = {}
     try:
         msg = json.loads(raw)
@@ -92,11 +105,9 @@ async def _handle(ws: Any, app: Any, raw: str | bytes) -> None:
         body = msg.get("body", "")
         headers = {
             k: v for k, v in msg.get("headers", {}).items()
-            # Strip hop-by-hop headers; httpx/ASGI will set content-length
             if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")
         }
 
-        # Call the local fastmcp ASGI app directly — no port binding needed
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             resp = await client.post("/mcp", content=body, headers=headers)
@@ -123,26 +134,67 @@ async def _handle(ws: Any, app: Any, raw: str | bytes) -> None:
             }))
 
 
-async def _build_app(cfg: dict[str, Any], start_time: float) -> Any:
-    """
-    Create a fastmcp ASGI app with:
-      - mcptunnel_health: built-in tool, always present, queries relay /health endpoint
-      - one tool set per configured backend (prefixed by server name if >1 server)
+# ---------- ASGI app builder ----------
 
-    Works with zero configured servers — useful for verifying the tunnel before
-    wiring up real MCP backends.
+class _KeyAuthMiddleware:
+    """
+    Minimal ASGI middleware that validates ?key= on all non-OPTIONS HTTP requests.
+
+    Uses raw ASGI (not BaseHTTPMiddleware) to avoid buffering streaming SSE responses.
+    Applied only in serve mode — tunnel mode skips this since the DO handles auth.
+    """
+
+    def __init__(self, app: Any, key: str) -> None:
+        self.app = app
+        self.key = key
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope.get("method") != "OPTIONS":
+            from urllib.parse import parse_qs
+            query = scope.get("query_string", b"").decode()
+            provided = parse_qs(query).get("key", [""])[0]
+            if provided != self.key:
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [(b"content-type", b"text/plain")],
+                })
+                await send({"type": "http.response.body", "body": b"Unauthorized: invalid or missing key"})
+                return
+        await self.app(scope, receive, send)
+
+
+async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool = False) -> Any:
+    """
+    Create and return the fastmcp ASGI app.
+
+    Always includes the built-in mcptunnel_health tool.
+    Imports configured backend servers (prefixed by name when >1 server).
+
+    add_key_auth=True: wraps the app with _KeyAuthMiddleware using cfg["key"].
+      Use for serve mode. Do NOT use for tunnel mode — the DO already validated the key.
+
+    Note: in start mode (serve + tunnel simultaneously), call this function twice
+    to get separate app instances. Sharing one app instance across both would require
+    the tunnel's internal ASGI calls to pass the key, which they don't.
     """
     servers = cfg.get("servers", [])
-    http_base = cfg["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
-    health_url = f"{http_base}/{cfg['user_id']}/health?key={cfg['key']}"
+
+    # Build health URL for the mcptunnel_health tool
+    health_url: str | None = None
+    if "tunnel" in cfg:
+        t = cfg["tunnel"]
+        instance_id = derive_instance_id(t["registration_token"])
+        http_base = t["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
+        health_url = f"{http_base}/{instance_id}/health?key={cfg['key']}"
 
     mcp = FastMCP("mcptunnel")
 
     @mcp.tool(name="mcptunnel_health")
     async def health() -> dict[str, Any]:
         """
-        Check mcptunnel status: daemon uptime + configured servers (local view),
-        plus relay-side stats fetched from the tunnel relay.
+        Check mcptunnel status: local daemon uptime and configured servers,
+        plus relay-side stats (daemon connected, request count) if a tunnel is configured.
         """
         local: dict[str, Any] = {
             "status": "running",
@@ -151,21 +203,53 @@ async def _build_app(cfg: dict[str, Any], start_time: float) -> Any:
             "hostname": socket.gethostname(),
             "configured_servers": [s["name"] for s in servers],
         }
-        try:
-            async with httpx.AsyncClient(timeout=5) as client:
-                resp = await client.get(health_url)
-            relay = resp.json() if resp.status_code == 200 else {"error": resp.text}
-        except Exception as exc:
-            relay = {"error": str(exc)}
+        relay: dict[str, Any] | None = None
+        if health_url:
+            try:
+                async with httpx.AsyncClient(timeout=5) as client:
+                    resp = await client.get(health_url)
+                relay = resp.json() if resp.status_code == 200 else {"error": resp.text}
+            except Exception as exc:
+                relay = {"error": str(exc)}
 
-        return {"daemon": local, "relay": relay}
+        result: dict[str, Any] = {"daemon": local}
+        if relay is not None:
+            result["relay"] = relay
+        return result
 
-    # Import configured backend servers
     use_prefix = len(servers) > 1
     for s in servers:
         transport = StdioTransport(command=s["command"], args=s.get("args", []))
         proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
-        # With >1 server, prefix tools to avoid collisions: "get_person" → "crm_get_person"
         await mcp.import_server(proxy, prefix=s["name"] if use_prefix else None)
 
-    return mcp.http_app(stateless_http=True)
+    app = mcp.http_app(stateless_http=True)
+
+    if add_key_auth and cfg.get("key"):
+        # Wrap with a raw ASGI middleware layer; the inner app (and its lifespan) is unchanged
+        return _WrappedApp(app, _KeyAuthMiddleware(app, cfg["key"]))
+
+    return app
+
+
+class _WrappedApp:
+    """
+    Thin wrapper that routes HTTP requests through key-auth middleware while
+    preserving access to the inner app's router (for lifespan management).
+
+    app.router.lifespan_context is accessed by the caller to start the lifespan;
+    HTTP requests go through the middleware wrapper instead.
+    """
+
+    def __init__(self, inner: Any, middleware: Any) -> None:
+        self._inner = inner
+        self._middleware = middleware
+        # Expose router so callers can do: async with app.router.lifespan_context(app)
+        self.router = inner.router
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await self._middleware(scope, receive, send)
+
+
+# Keep the old name as an alias so existing callers don't break during transition
+_build_app = build_app

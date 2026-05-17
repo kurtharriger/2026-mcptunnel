@@ -193,20 +193,20 @@ Current MCP ecosystem (claude.ai, chatgpt custom GPTs) does not support `Authori
 |---|---|
 | Worker: WebSocket relay + DO | ✅ |
 | Worker: health endpoint | ✅ |
-| Worker: userId in path | ✅ (needs → instance_id) |
-| Worker: single-key auth | ✅ (needs → key set from hello) |
-| Worker: RT validation for daemon connect | ❌ |
-| Worker: 30-day alarm on disconnect | ❌ |
+| Worker: instance_id routing (was userId) | ✅ |
+| Worker: RT validation for daemon connect | ✅ |
+| Worker: key-set auth from hello message | ✅ |
+| Worker: 30-day alarm on disconnect | ✅ |
 | Daemon: WebSocket relay loop + reconnect | ✅ |
-| Daemon: hello message | ✅ |
+| Daemon: hello message with keys array | ✅ |
 | Daemon: mcptunnel_health built-in tool | ✅ |
-| Daemon: serve (local HTTP) command | ✅ |
-| Daemon: daemon (tunnel) command | ✅ |
-| Daemon: start (both) command | ❌ |
-| Daemon: check command | ❌ |
-| Daemon: tunnel register command | ❌ |
-| Config: key at top level | ❌ (currently relay_url/user_id at top) |
-| Config: serve + tunnel sections | ❌ |
-| Config: registration_token in tunnel | ❌ |
-| Config: instance_id derived from RT | ❌ |
-| Config: ephemeral key when no config | ❌ |
+| Daemon: serve command (local HTTP + key auth) | ✅ |
+| Daemon: daemon command (tunnel only) | ✅ |
+| Daemon: start command (serve + tunnel) | ✅ |
+| Daemon: check command | ✅ |
+| Config: key at top level | ✅ |
+| Config: serve + tunnel sections | ✅ |
+| Config: registration_token in tunnel | ✅ |
+| Config: instance_id derived from RT | ✅ |
+| Config: ephemeral key for serve without config | ✅ |
+| Daemon: tunnel register command | ❌ (edit config manually for now) |
