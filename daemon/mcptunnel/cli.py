@@ -3,9 +3,9 @@ mcptunnel CLI entry point.
 
 Commands:
   mcptunnel init        — interactive setup, writes ~/.mcptunnel/config.json
-  mcptunnel start       — run everything enabled in config (default command)
-  mcptunnel serve       — local HTTP MCP server only (no relay)
-  mcptunnel tunnel      — tunnel relay only (no local server)
+  mcptunnel run         — run whatever is enabled in config (default command)
+  mcptunnel run --serve — local HTTP MCP server only (no relay)
+  mcptunnel run --tunnel — tunnel relay only (no local server)
   mcptunnel check       — validate config, list available tools, exit
   mcptunnel url         — print configured MCP URLs
 """
@@ -40,13 +40,15 @@ def main() -> None:
 
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("init", help="Interactive setup — create config file")
-    sub.add_parser("start", help="Run everything enabled in config (default)")
 
-    serve_cmd = sub.add_parser("serve", help="Local HTTP MCP server only — no relay needed")
-    serve_cmd.add_argument("port", nargs="?", type=int, help="Port override (default: from config or 3222)")
-    serve_cmd.add_argument("--host", help="Host override (default: from config or 127.0.0.1)")
+    run_cmd = sub.add_parser("run", help="Run mcptunnel (default command)")
+    run_cmd.add_argument("--serve", dest="serve", action="store_true", default=False,
+                         help="Run local HTTP server (overrides config)")
+    run_cmd.add_argument("--tunnel", dest="tunnel", action="store_true", default=False,
+                         help="Run tunnel relay (overrides config)")
+    run_cmd.add_argument("--port", type=int, help="Local server port (default: from config or 3222)")
+    run_cmd.add_argument("--host", help="Local server host (default: from config or 127.0.0.1)")
 
-    sub.add_parser("tunnel", help="Tunnel relay only — connects to relay service")
     check_cmd = sub.add_parser("check", help="Validate config and list available tools, then exit")
     check_cmd.add_argument("--json", dest="output_json", action="store_true", help="Output as JSON")
 
@@ -61,7 +63,7 @@ def main() -> None:
         datefmt="%H:%M:%S",
     )
 
-    command = args.command or "start"
+    command = args.command or "run"
 
     # --- init ---
     if command == "init":
@@ -74,55 +76,56 @@ def main() -> None:
             print(f"\nAborted: {e}", file=sys.stderr)
             sys.exit(1)
 
-    # --- start: run serve + tunnel based on config ---
-    elif command == "start":
-        cfg = _load_or_exit(args.config)
-        has_serve = "serve" in cfg
-        has_tunnel = "tunnel" in cfg
-        if not has_serve and not has_tunnel:
-            print("Nothing to start — add a 'serve' and/or 'tunnel' section to config.", file=sys.stderr)
-            print(f"Edit {args.config} or run: mcptunnel init", file=sys.stderr)
-            sys.exit(1)
-        try:
-            asyncio.run(_run_start(cfg))
-        except KeyboardInterrupt:
-            print("\nStopped.", file=sys.stderr)
-
-    # --- serve: local HTTP only ---
-    elif command == "serve":
+    # --- run: serve and/or tunnel ---
+    elif command == "run":
         import secrets as _secrets
+        flag_serve = args.serve
+        flag_tunnel = args.tunnel
+
+        # Load config; allow missing only when --serve is the sole mode requested
         try:
             cfg = cfg_mod.load(args.config)
         except FileNotFoundError:
-            cfg = {"auth_key": _secrets.token_hex(32), "registration_key": _secrets.token_hex(32), "servers": []}
-            print("\nNo config found — starting ephemeral session (keys will not be saved).", file=sys.stderr)
+            if flag_serve and not flag_tunnel:
+                cfg = {"auth_key": _secrets.token_hex(32), "registration_key": _secrets.token_hex(32), "servers": []}
+                print("No config found — starting ephemeral session (keys will not be saved).", file=sys.stderr)
+            else:
+                print(f"Config not found at {args.config}\nRun: mcptunnel init", file=sys.stderr)
+                sys.exit(1)
         except (ValueError, KeyError) as e:
             print(f"Config error: {e}", file=sys.stderr)
-            print(f"Fix {args.config} or delete it to start an ephemeral session.", file=sys.stderr)
             sys.exit(1)
-        serve_cfg = cfg.get("serve", {})
-        host = getattr(args, "host", None) or serve_cfg.get("host", "127.0.0.1")
-        port = getattr(args, "port", None) or serve_cfg.get("port", 3222)
-        display = "localhost" if host == "127.0.0.1" else host
-        from .config import derive_registration_id, derive_key_id
-        reg_id = derive_registration_id(cfg["registration_key"])
-        key_id = derive_key_id(cfg["auth_key"])
-        mcp_url = f"http://{display}:{port}/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
-        print(mcp_url, flush=True)
-        print(f'Add to .mcp.json: {{"type":"http","url":"{mcp_url}"}}\n', file=sys.stderr)
-        try:
-            asyncio.run(_run_serve(cfg, host, port))
-        except KeyboardInterrupt:
-            print("\nStopped.", file=sys.stderr)
 
-    # --- tunnel: relay only ---
-    elif command == "tunnel":
-        cfg = _load_or_exit(args.config)
-        if "tunnel" not in cfg:
+        # Flags override config; no flags means use whatever config has
+        run_serve = flag_serve or (not flag_tunnel and "serve" in cfg)
+        run_tunnel = flag_tunnel or (not flag_serve and "tunnel" in cfg)
+
+        if not run_serve and not run_tunnel:
+            print("Nothing to run — add a 'serve' or 'tunnel' section to config, or pass --serve/--tunnel.", file=sys.stderr)
+            sys.exit(1)
+
+        if run_tunnel and "tunnel" not in cfg:
             print("No 'tunnel' section in config. Run 'mcptunnel init' to configure one.", file=sys.stderr)
             sys.exit(1)
+
+        # Apply port/host overrides and ensure serve section exists
+        if run_serve:
+            serve_cfg = cfg.setdefault("serve", {"host": "127.0.0.1", "port": 3222})
+            if args.host:
+                serve_cfg["host"] = args.host
+            if args.port:
+                serve_cfg["port"] = args.port
+            host = serve_cfg.get("host", "127.0.0.1")
+            port = serve_cfg.get("port", 3222)
+            display = "localhost" if host == "127.0.0.1" else host
+            reg_id = cfg_mod.derive_registration_id(cfg["registration_key"])
+            key_id = cfg_mod.derive_key_id(cfg["auth_key"])
+            local_url = f"http://{display}:{port}/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
+            print(local_url, flush=True)
+            print(f'Add to .mcp.json: {{"type":"http","url":"{local_url}"}}', file=sys.stderr)
+
         try:
-            asyncio.run(daemon_mod.run(cfg))
+            asyncio.run(_run(cfg, run_serve=run_serve, run_tunnel=run_tunnel))
         except KeyboardInterrupt:
             print("\nStopped.", file=sys.stderr)
 
@@ -145,18 +148,15 @@ def main() -> None:
 
 # ---------- Async runners ----------
 
-async def _run_start(cfg: dict) -> None:
-    """Run serve and/or daemon concurrently based on config."""
+async def _run(cfg: dict, run_serve: bool, run_tunnel: bool) -> None:
+    """Run serve and/or tunnel concurrently."""
     tasks = []
     start_time = time.time()
-
-    if "serve" in cfg:
+    if run_serve:
         s = cfg["serve"]
         tasks.append(_run_serve(cfg, s.get("host", "127.0.0.1"), s.get("port", 3222), start_time=start_time))
-
-    if "tunnel" in cfg:
+    if run_tunnel:
         tasks.append(daemon_mod.run(cfg))
-
     await asyncio.gather(*tasks)
 
 
