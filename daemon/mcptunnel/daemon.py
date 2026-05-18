@@ -299,7 +299,6 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
         """
         return await _health_data()
 
-    use_prefix = len(servers) > 1
     for s in servers:
         stype = s.get("type", "stdio")
         if stype == "sse":
@@ -309,7 +308,7 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
         else:
             transport = StdioTransport(command=s["command"], args=s.get("args", []))
         proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
-        await mcp.import_server(proxy, prefix=s["name"] if use_prefix else None)
+        await mcp.import_server(proxy, prefix=s["name"])
 
     app = mcp.http_app(stateless_http=True)
 
