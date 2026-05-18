@@ -338,8 +338,8 @@ async def _run_check(cfg: dict, output_json: bool = False) -> None:
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
                 headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
             )
-    except httpx.ConnectError:
-        print(f"Cannot connect — is mcptunnel running?  (tried {url.split('?')[0]})", file=sys.stderr)
+    except httpx.RequestError as exc:
+        print(f"Cannot connect — is mcptunnel running?  (tried {url.split('?')[0]})\n{exc}", file=sys.stderr)
         sys.exit(1)
 
     if resp.status_code != 200:
@@ -347,10 +347,14 @@ async def _run_check(cfg: dict, output_json: bool = False) -> None:
         sys.exit(1)
 
     tools = []
-    for line in resp.text.splitlines():
-        if line.startswith("data: "):
-            tools = _json.loads(line[6:]).get("result", {}).get("tools", [])
-            break
+    try:
+        for line in resp.text.splitlines():
+            if line.startswith("data: "):
+                tools = _json.loads(line[6:]).get("result", {}).get("tools", [])
+                break
+    except (_json.JSONDecodeError, KeyError, TypeError) as exc:
+        print(f"Unexpected response format: {exc}\n{resp.text[:200]}", file=sys.stderr)
+        sys.exit(1)
 
     if output_json:
         print(_json.dumps({
