@@ -140,6 +140,11 @@ Pending requests live in-memory in the DO. If the DO hibernates mid-request, pro
 | `mcptunnel server list\|add\|remove` | Manage MCP backend entries in config. |
 | `mcptunnel check [--json]` | Validate config, list available tools, exit. |
 | `mcptunnel url [--json]` | Print configured MCP URLs. |
+| `mcptunnel service install` | Write launchd plist and load as a user agent (macOS). |
+| `mcptunnel service uninstall` | Unload the service and delete the plist. |
+| `mcptunnel service start\|stop` | Start or stop the loaded service. |
+| `mcptunnel service status` | Show whether the service is running and its PID. |
+| `mcptunnel service logs [-f]` | Print recent stderr log; `-f` follows like `tail -f`. |
 
 All data output goes to stdout; all prose, warnings, and logs go to stderr. `--json` on `url` and `check` emits structured JSON for agent/script use.
 
@@ -189,9 +194,18 @@ Using `new_classes` (the older form) may work but `new_sqlite_classes` is requir
 ### Key-in-URL vs Bearer
 Current MCP ecosystem (claude.ai, chatgpt custom GPTs) does not support `Authorization: Bearer` headers when configuring remote MCP servers. The shared key must go in the query string. This is a pragmatic workaround, not a security recommendation. Watch for ecosystem support to improve.
 
+### Cloudflare blocks Python's default urllib user-agent
+`urllib.request.urlopen` sends `User-Agent: Python-urllib/3.x` by default. Cloudflare's bot protection returns 403 for this on the tunnel relay, even with a valid key — while the same URL works fine from curl or httpx.
+**Fix:** wrap the URL in a `Request` object with a custom header:
+```python
+req = urllib.request.Request(url, headers={"User-Agent": "mcptunnel/0.1.0"})
+urllib.request.urlopen(req, timeout=3)
+```
+This affects any synchronous HTTP call from daemon-side code targeting the relay (e.g. the `service start` health wait loop).
+
 ---
 
 ## Known gaps
 
-- `mcptunnel service install/uninstall/start/stop/status/logs` — OS-level service management (launchd on macOS, systemd on Linux). Not yet implemented; use `launchctl`/`systemctl` manually with `mcptunnel run` as the foreground command.
+- `mcptunnel service *` — macOS launchd implemented. systemd (Linux) not yet implemented; use `systemctl` manually with `mcptunnel run` as the foreground command.
 - No `config set` command — editing serve host/port or relay URL requires editing `~/.mcptunnel/config.json` directly.

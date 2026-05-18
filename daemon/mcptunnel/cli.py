@@ -8,11 +8,14 @@ Commands:
   mcptunnel run --tunnel — tunnel relay only (no local server)
   mcptunnel check       — validate config, list available tools, exit
   mcptunnel url         — print configured MCP URLs
+  mcptunnel service install|uninstall|start|stop|status|logs  — macOS launchd management
 """
 
 import argparse
 import asyncio
 import logging
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -68,6 +71,16 @@ def main() -> None:
 
     url_cmd = sub.add_parser("url", help="Print configured MCP URLs")
     url_cmd.add_argument("--json", dest="output_json", action="store_true", help="Output as JSON")
+
+    svc_cmd = sub.add_parser("service", help="Manage mcptunnel as a macOS launchd service")
+    svc_sub = svc_cmd.add_subparsers(dest="service_command")
+    svc_sub.add_parser("install", help="Write launchd plist and load the service")
+    svc_sub.add_parser("uninstall", help="Unload the service and remove the plist")
+    svc_sub.add_parser("start", help="Start the service (must be installed)")
+    svc_sub.add_parser("stop", help="Stop the service")
+    svc_sub.add_parser("status", help="Show whether the service is running")
+    logs_cmd = svc_sub.add_parser("logs", help="Show recent service log output")
+    logs_cmd.add_argument("--follow", "-f", action="store_true", help="Follow log output (like tail -f)")
 
     args = parser.parse_args()
 
@@ -191,6 +204,27 @@ def main() -> None:
         else:
             cfg_mod.print_urls(cfg)
 
+    # --- service: macOS launchd management ---
+    elif command == "service":
+        if not args.service_command:
+            print("Usage: mcptunnel service {install,uninstall,start,stop,status,logs}", file=sys.stderr)
+            sys.exit(1)
+        sc = args.service_command
+        if sc == "install":
+            _svc_install(args.config)
+            _svc_wait_ready(args.config)
+        elif sc == "uninstall":
+            _svc_uninstall()
+        elif sc == "start":
+            _svc_start()
+            _svc_wait_ready(args.config)
+        elif sc == "stop":
+            _svc_stop()
+        elif sc == "status":
+            _svc_status()
+        elif sc == "logs":
+            _svc_logs(follow=args.follow)
+
 
 # ---------- Async runners ----------
 
@@ -294,6 +328,261 @@ def _load_or_exit(path: Path, allow_missing: bool = False) -> dict | None:
     except (ValueError, KeyError) as e:
         print(f"Config error: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+# ---------- macOS launchd service management ----------
+
+_LAUNCHD_LABEL = "com.mcptunnel.daemon"
+_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{_LAUNCHD_LABEL}.plist"
+_LOG_OUT = Path.home() / ".mcptunnel" / "daemon.log"
+_LOG_ERR = Path.home() / ".mcptunnel" / "daemon.err.log"
+
+
+def _make_plist(bin_path: str, config_path: Path) -> str:
+    args = [bin_path, "--config", str(config_path.resolve()), "run"]
+    args_xml = "\n".join(f"        <string>{a}</string>" for a in args)
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{_LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{args_xml}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{_LOG_OUT}</string>
+    <key>StandardErrorPath</key>
+    <string>{_LOG_ERR}</string>
+</dict>
+</plist>
+"""
+
+
+def _svc_wait_ready(config_path: Path) -> None:
+    """
+    Wait for the service to be up. Three phases, each with its own timeout:
+
+    1. Poll launchctl until a PID appears (10s) — catches crash-on-startup.
+    2. If serve mode: poll local /health until HTTP 200 (15s).
+    3. If tunnel mode: poll relay /health until {"connected": true} (20s) — confirms
+       the daemon established its WebSocket to the relay.
+
+    Warns on timeout instead of exiting — the service may be slow to start.
+    """
+    import json as _json
+    import time
+    import urllib.request
+
+    # Phase 1: wait for launchd to show a PID
+    print("Waiting for process…", file=sys.stderr)
+    pid = None
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        r = subprocess.run(["launchctl", "list", _LAUNCHD_LABEL], capture_output=True, text=True)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                line = line.strip()
+                if line.startswith('"PID"'):
+                    pid = line.split("=", 1)[-1].strip().rstrip(";").strip()
+                    break
+        if pid:
+            break
+        time.sleep(0.5)
+
+    if not pid:
+        print("Timed out waiting for process to start — check: mcptunnel service logs", file=sys.stderr)
+        return
+    print(f"Process up (pid={pid}).", file=sys.stderr)
+
+    # Phase 2+: poll health endpoints — each gets its own timeout
+    try:
+        # Suppress the "no servers" warning — irrelevant during a health wait
+        _cfg_logger = logging.getLogger("mcptunnel.config")
+        _saved = _cfg_logger.level
+        _cfg_logger.setLevel(logging.ERROR)
+        try:
+            cfg = cfg_mod.load(config_path)
+        finally:
+            _cfg_logger.setLevel(_saved)
+    except Exception:
+        return  # can't load config; skip health check
+
+    reg_id = cfg_mod.derive_registration_id(cfg["registration_key"])
+    key_id = cfg_mod.derive_key_id(cfg["auth_key"])
+    auth_key = cfg["auth_key"]
+
+    # serve: any HTTP 200 means the local server is up (15s)
+    # tunnel: HTTP 200 with {"connected": true} means the daemon established the relay WS (20s)
+    endpoints: list[tuple[str, str, bool, float]] = []
+    if "serve" in cfg:
+        s = cfg["serve"]
+        host = s.get("host", "127.0.0.1")
+        port = s.get("port", 3222)
+        endpoints.append(("serve", f"http://{host}:{port}/{reg_id}/{key_id}/health?key={auth_key}", False, 15.0))
+    if "tunnel" in cfg:
+        http_base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
+        endpoints.append(("tunnel", f"{http_base}/{reg_id}/{key_id}/health?key={auth_key}", True, 20.0))
+
+    for label, url, need_connected, phase_timeout in endpoints:
+        print(f"Waiting for {label} endpoint…", file=sys.stderr)
+        deadline = time.monotonic() + phase_timeout
+        # Cloudflare blocks Python-urllib's default user-agent; use a custom one.
+        req = urllib.request.Request(url, headers={"User-Agent": "mcptunnel/0.1.0"})
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    if resp.status == 200:
+                        if not need_connected:
+                            print(f"  {label} ready.", file=sys.stderr)
+                            break
+                        data = _json.loads(resp.read())
+                        if data.get("connected"):
+                            print(f"  {label} ready (daemon connected).", file=sys.stderr)
+                            break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        else:
+            print(f"Timed out waiting for {label} — check: mcptunnel service logs", file=sys.stderr)
+
+
+def _svc_install(config_path: Path) -> None:
+    if not config_path.exists():
+        print(f"Config not found at {config_path} — run: mcptunnel init", file=sys.stderr)
+        sys.exit(1)
+
+    bin_path = shutil.which("mcptunnel") or str(Path(sys.argv[0]).resolve())
+    plist = _make_plist(bin_path, config_path)
+
+    _PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _LOG_OUT.parent.mkdir(parents=True, exist_ok=True)
+
+    if _PLIST_PATH.exists():
+        # Unload first so we can replace the plist cleanly.
+        subprocess.run(["launchctl", "unload", str(_PLIST_PATH)], capture_output=True)
+
+    _PLIST_PATH.write_text(plist)
+    result = subprocess.run(["launchctl", "load", str(_PLIST_PATH)], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"launchctl load failed: {result.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Service installed and started.", file=sys.stderr)
+    print(f"  plist:  {_PLIST_PATH}", file=sys.stderr)
+    print(f"  stdout: {_LOG_OUT}", file=sys.stderr)
+    print(f"  stderr: {_LOG_ERR}", file=sys.stderr)
+
+
+def _svc_uninstall() -> None:
+    if not _PLIST_PATH.exists():
+        print("Service not installed (plist not found).", file=sys.stderr)
+        sys.exit(1)
+    subprocess.run(["launchctl", "unload", str(_PLIST_PATH)], capture_output=True)
+    _PLIST_PATH.unlink()
+    print("Service unloaded and plist removed.", file=sys.stderr)
+
+
+def _svc_pid() -> int | None:
+    """Return the running PID from launchctl, or None if not running."""
+    r = subprocess.run(["launchctl", "list", _LAUNCHD_LABEL], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith('"PID"'):
+            raw = line.split("=", 1)[-1].strip().rstrip(";").strip()
+            try:
+                return int(raw)
+            except ValueError:
+                return None
+    return None
+
+
+def _svc_start() -> None:
+    # Use `launchctl load` rather than `launchctl start`: with KeepAlive: true,
+    # `start` just sends SIGTERM and launchd immediately restarts the process.
+    # `load` re-registers the job so it actually starts (and will stay running).
+    if not _PLIST_PATH.exists():
+        print("Service not installed — run: mcptunnel service install", file=sys.stderr)
+        sys.exit(1)
+    result = subprocess.run(["launchctl", "load", str(_PLIST_PATH)], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"launchctl load failed: {result.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    print("Service started.", file=sys.stderr)
+
+
+def _svc_stop() -> None:
+    # Use `launchctl unload` rather than `launchctl stop`: with KeepAlive: true,
+    # `stop` sends SIGTERM but launchd immediately restarts the process.
+    # `unload` removes the job from launchd so it stays stopped.
+    if not _PLIST_PATH.exists():
+        print("Service not installed — run: mcptunnel service install", file=sys.stderr)
+        sys.exit(1)
+
+    # Grab PID before unloading so we can wait for the process to exit.
+    pid = _svc_pid()
+
+    result = subprocess.run(["launchctl", "unload", str(_PLIST_PATH)], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"launchctl unload failed: {result.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+
+    if pid:
+        import time, os
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)  # signal 0 = existence check only, no signal delivered; raises ProcessLookupError when gone
+            except ProcessLookupError:
+                break
+            time.sleep(0.2)
+        else:
+            print(f"Warning: process {pid} still running after 10s.", file=sys.stderr)
+
+    print("Service stopped.", file=sys.stderr)
+
+
+def _svc_status() -> None:
+    if not _PLIST_PATH.exists():
+        print("not installed", file=sys.stderr)
+        return
+    result = subprocess.run(
+        ["launchctl", "list", _LAUNCHD_LABEL], capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        print("stopped  (installed but not loaded)", file=sys.stderr)
+        return
+    pid = _svc_pid()
+    if pid:
+        print(f"running  pid={pid}", file=sys.stderr)
+    else:
+        exit_status = None
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if line.startswith('"LastExitStatus"'):
+                exit_status = line.split("=", 1)[-1].strip().rstrip(";").strip()
+        status_note = f"  last exit status: {exit_status}" if exit_status else ""
+        print(f"stopped{status_note}", file=sys.stderr)
+
+
+def _svc_logs(follow: bool = False, lines: int = 50) -> None:
+    # stderr log has the most useful output (progress, warnings, errors)
+    log = _LOG_ERR if _LOG_ERR.exists() else _LOG_OUT
+    if not log.exists():
+        print(f"No log file found at {_LOG_ERR}", file=sys.stderr)
+        print(f"(stdout log would be at {_LOG_OUT})", file=sys.stderr)
+        return
+    if follow:
+        subprocess.run(["tail", "-f", str(log)])
+    else:
+        subprocess.run(["tail", f"-n{lines}", str(log)])
 
 
 if __name__ == "__main__":

@@ -123,3 +123,27 @@ https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 | `mcptunnel server remove <name>` | Remove an MCP backend |
 | `mcptunnel check [--json]` | Validate config, list available tools, exit |
 | `mcptunnel url [--json]` | Print configured MCP URLs |
+| `mcptunnel service install` | Install and start as a macOS launchd user agent |
+| `mcptunnel service uninstall` | Stop and remove the launchd service |
+| `mcptunnel service start` | Start the service (waits until ready) |
+| `mcptunnel service stop` | Stop the service |
+| `mcptunnel service status` | Show whether the service is running |
+| `mcptunnel service logs [-f]` | Show recent log output; `-f` to follow |
+
+## Running as a background service (macOS)
+
+To have mcptunnel start automatically at login and restart on crash:
+
+```bash
+mcptunnel service install   # writes plist, loads service, waits until ready
+mcptunnel service status    # running  pid=XXXXX
+mcptunnel service logs      # recent output
+mcptunnel service logs -f   # follow live output
+mcptunnel service stop      # stop without uninstalling
+mcptunnel service start     # start again
+mcptunnel service uninstall # remove completely
+```
+
+Logs are written to `~/.mcptunnel/daemon.log` (stdout) and `~/.mcptunnel/daemon.err.log` (stderr). The service uses `KeepAlive: true`, so launchd automatically restarts it if it crashes.
+
+`service start` and `service install` wait for the service to be genuinely ready before returning — they poll the local HTTP endpoint (if serve mode is configured) and the relay health endpoint (if tunnel mode is configured) to confirm connectivity, not just that the process launched.
