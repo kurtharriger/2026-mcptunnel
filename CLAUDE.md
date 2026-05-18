@@ -127,19 +127,21 @@ Pending requests live in-memory in the DO. If the DO hibernates mid-request, pro
 
 ---
 
-## Commands (target)
+## Commands (current)
 
 | Command | What it does |
 |---|---|
-| `mcptunnel init` | Interactive setup. Generates key + RT. Optionally configures serve/tunnel. |
-| `mcptunnel start` | Runs whatever is enabled in config (serve, tunnel, or both). |
-| `mcptunnel serve [PORT]` | Local HTTP MCP server only. |
-| `mcptunnel daemon` | Tunnel relay only. |
-| `mcptunnel check` | Validate config, list available tools, exit. No server started. |
-| `mcptunnel url` | Print configured MCP URLs. |
-| `mcptunnel tunnel register` | Add/update tunnel section in existing config. |
+| `mcptunnel init` | Interactive setup. Prompts: local or tunnel. Generates keys. |
+| `mcptunnel run` | Run whatever is enabled in config (serve, tunnel, or both). |
+| `mcptunnel run --serve` | Local HTTP MCP server only. |
+| `mcptunnel run --tunnel` | Tunnel relay only. |
+| `mcptunnel run --serve --port N --host H` | Override serve bind address. |
+| `mcptunnel run --serve` (no config) | Ephemeral session — keys not saved. Mirrors ngrok. |
+| `mcptunnel server list\|add\|remove` | Manage MCP backend entries in config. |
+| `mcptunnel check [--json]` | Validate config, list available tools, exit. |
+| `mcptunnel url [--json]` | Print configured MCP URLs. |
 
-`mcptunnel serve` with no config generates an ephemeral key (not persisted, new key on next run). Mirrors ngrok behaviour.
+All data output goes to stdout; all prose, warnings, and logs go to stderr. `--json` on `url` and `check` emits structured JSON for agent/script use.
 
 ---
 
@@ -191,4 +193,5 @@ Current MCP ecosystem (claude.ai, chatgpt custom GPTs) does not support `Authori
 
 ## Known gaps
 
-- `mcptunnel tunnel register` — add/update tunnel section interactively. Edit config manually for now.
+- `mcptunnel service install/uninstall/start/stop/status/logs` — OS-level service management (launchd on macOS, systemd on Linux). Not yet implemented; use `launchctl`/`systemctl` manually with `mcptunnel run` as the foreground command.
+- No `config set` command — editing serve host/port or relay URL requires editing `~/.mcptunnel/config.json` directly.

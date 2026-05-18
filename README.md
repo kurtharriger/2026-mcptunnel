@@ -47,22 +47,30 @@ uv sync          # or: pip install .
 mcptunnel init   # interactive — creates ~/.mcptunnel/config.json
 ```
 
-Prompts for whether to enable a local server, a tunnel relay, and your first MCP backend.
+Prompts for access mode: local only (localhost) or remote tunnel. Keys are generated automatically.
 
-### 4. Start
+### 4. Add MCP servers
 
 ```bash
-mcptunnel start       # run whatever is enabled in config (serve + tunnel, or both)
-mcptunnel serve       # local HTTP server only
-mcptunnel daemon      # tunnel relay only
+mcptunnel server add myserver --command uv --args run myserver
+mcptunnel server list
 ```
 
-The daemon prints the MCP URL to add to your client.
+### 5. Run
 
-### 5. Add to your MCP client
+```bash
+mcptunnel run            # run whatever is enabled in config
+mcptunnel run --serve    # local HTTP server only
+mcptunnel run --tunnel   # tunnel relay only
+mcptunnel run --port 3333  # override port
+```
+
+The MCP URL is printed to stdout on startup.
+
+### 6. Add to your MCP client
 
 - **claude.ai**: Settings → MCP Servers → Add → paste the tunnel URL
-- **Claude Code / Cursor**: add the local URL from `mcptunnel serve` to `.mcp.json`
+- **Claude Code / Cursor**: add the local URL to `.mcp.json`
 
 ---
 
@@ -106,8 +114,12 @@ https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 | Command | What it does |
 |---|---|
 | `mcptunnel init` | Interactive setup — generates keys, creates config |
-| `mcptunnel start` | Run serve + tunnel (or whichever is configured) |
-| `mcptunnel serve [PORT]` | Local HTTP MCP server only |
-| `mcptunnel daemon` | Tunnel relay only |
-| `mcptunnel check` | Validate config, list available tools, exit |
-| `mcptunnel url` | Print configured MCP URLs |
+| `mcptunnel run` | Run whatever is enabled in config |
+| `mcptunnel run --serve` | Local HTTP MCP server only |
+| `mcptunnel run --tunnel` | Tunnel relay only |
+| `mcptunnel run --port N` | Override local server port |
+| `mcptunnel server list` | List configured MCP backends |
+| `mcptunnel server add <name> --command <cmd> --args ...` | Add an MCP backend |
+| `mcptunnel server remove <name>` | Remove an MCP backend |
+| `mcptunnel check [--json]` | Validate config, list available tools, exit |
+| `mcptunnel url [--json]` | Print configured MCP URLs |
