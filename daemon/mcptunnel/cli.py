@@ -57,11 +57,16 @@ def main() -> None:
 
     server_sub.add_parser("list", help="List configured MCP servers")
 
-    add_cmd = server_sub.add_parser("add", help="Add an MCP server")
+    add_cmd = server_sub.add_parser("add", help="Add an MCP server",
+                                    usage="mcptunnel server add [--type TYPE] NAME COMMAND-OR-URL [ARGS...]")
+    add_cmd.add_argument("--type", dest="server_type", default="stdio",
+                         choices=["stdio", "sse", "streamable_http"],
+                         help="Transport type (default: stdio)")
     add_cmd.add_argument("name", help="Server name (used as tool prefix when multiple servers)")
-    add_cmd.add_argument("--command", dest="exec_command", required=True, help="Command to run the server")
-    add_cmd.add_argument("--args", nargs=argparse.REMAINDER, default=[], metavar="ARG",
-                         help="Arguments for the command (everything after --args is passed through)")
+    add_cmd.add_argument("exec_command", metavar="COMMAND_OR_URL",
+                         help="Command to run (stdio) or URL to connect to (sse/streamable_http)")
+    add_cmd.add_argument("args", nargs=argparse.REMAINDER, default=[], metavar="ARG",
+                         help="Arguments passed to the command (stdio only)")
 
     rm_cmd = server_sub.add_parser("remove", help="Remove an MCP server by name")
     rm_cmd.add_argument("name", help="Server name to remove")
@@ -115,14 +120,23 @@ def main() -> None:
                 print("No servers configured.", file=sys.stderr)
             else:
                 for s in servers:
-                    parts = [s["command"]] + s.get("args", [])
-                    print(f"{s['name']}\t{' '.join(parts)}", flush=True)
+                    stype = s.get("type", "stdio")
+                    if stype == "stdio":
+                        endpoint = " ".join([s["command"]] + s.get("args", []))
+                    else:
+                        endpoint = s.get("url", "")
+                    print(f"{s['name']}\t{stype}\t{endpoint}", flush=True)
         elif args.server_command == "add":
             servers = cfg.setdefault("servers", [])
             if any(s["name"] == args.name for s in servers):
                 print(f"Server '{args.name}' already exists. Remove it first.", file=sys.stderr)
                 sys.exit(1)
-            servers.append({"name": args.name, "command": args.exec_command, "args": args.args})
+            stype = args.server_type
+            if stype == "stdio":
+                entry = {"name": args.name, "type": "stdio", "command": args.exec_command, "args": args.args}
+            else:
+                entry = {"name": args.name, "type": stype, "url": args.exec_command}
+            servers.append(entry)
             cfg_mod.save(cfg, args.config)
             print(f"Added server '{args.name}'.", file=sys.stderr)
         elif args.server_command == "remove":

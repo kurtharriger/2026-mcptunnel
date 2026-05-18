@@ -35,6 +35,8 @@ import websockets
 from fastmcp import FastMCP
 from fastmcp.client import Client
 from fastmcp.client.transports.stdio import StdioTransport
+from fastmcp.client.transports.sse import SSETransport
+from fastmcp.client.transports.http import StreamableHttpTransport
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -289,7 +291,13 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
 
     use_prefix = len(servers) > 1
     for s in servers:
-        transport = StdioTransport(command=s["command"], args=s.get("args", []))
+        stype = s.get("type", "stdio")
+        if stype == "sse":
+            transport = SSETransport(s["url"])
+        elif stype == "streamable_http":
+            transport = StreamableHttpTransport(s["url"])
+        else:
+            transport = StdioTransport(command=s["command"], args=s.get("args", []))
         proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
         await mcp.import_server(proxy, prefix=s["name"] if use_prefix else None)
 

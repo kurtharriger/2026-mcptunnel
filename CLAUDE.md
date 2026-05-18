@@ -32,7 +32,8 @@ The relay pattern means **no open ports, no DNS setup, works through NAT/firewal
   "auth_key": "abc123...",
   "registration_key": "xyz...",
   "servers": [
-    { "name": "crm", "command": "uv", "args": ["run", "crm"] }
+    { "name": "crm", "type": "stdio", "command": "uv", "args": ["run", "crm"] },
+    { "name": "remote", "type": "sse", "url": "https://example.com/sse" }
   ],
   "serve": {
     "host": "127.0.0.1",
@@ -137,7 +138,11 @@ Pending requests live in-memory in the DO. If the DO hibernates mid-request, pro
 | `mcptunnel run --tunnel` | Tunnel relay only. |
 | `mcptunnel run --serve --port N --host H` | Override serve bind address. |
 | `mcptunnel run --serve` (no config) | Ephemeral session — keys not saved. Mirrors ngrok. |
-| `mcptunnel server list\|add\|remove` | Manage MCP backend entries in config. |
+| `mcptunnel server list` | List configured MCP servers. |
+| `mcptunnel server add NAME CMD [ARGS...]` | Add a stdio server (subprocess). |
+| `mcptunnel server add --type sse NAME URL` | Add an SSE server. |
+| `mcptunnel server add --type streamable_http NAME URL` | Add a streamable HTTP server. |
+| `mcptunnel server remove NAME` | Remove a server by name. |
 | `mcptunnel check [--json]` | Validate config, list available tools, exit. |
 | `mcptunnel url [--json]` | Print configured MCP URLs. |
 | `mcptunnel service install` | Write launchd plist and load as a user agent (macOS). |
@@ -202,6 +207,36 @@ req = urllib.request.Request(url, headers={"User-Agent": "mcptunnel/0.1.0"})
 urllib.request.urlopen(req, timeout=3)
 ```
 This affects any synchronous HTTP call from daemon-side code targeting the relay (e.g. the `service start` health wait loop).
+
+---
+
+## Testing server transports
+
+`daemon/hello_mcp.py` is a minimal FastMCP server with a single `hello(name)` tool. Use it to verify each transport type works end-to-end with mcptunnel.
+
+**stdio** — mcptunnel launches it as a subprocess; no pre-running process needed:
+```bash
+mcptunnel server add hello python3 /path/to/daemon/hello_mcp.py
+mcptunnel check
+```
+
+**SSE** — start the server first, then add it and check:
+```bash
+python3 daemon/hello_mcp.py --transport sse --port 8001 &
+mcptunnel server add hello --type sse http://127.0.0.1:8001/sse
+mcptunnel check
+kill %1
+```
+
+**Streamable HTTP**:
+```bash
+python3 daemon/hello_mcp.py --transport streamable_http --port 8002 &
+mcptunnel server add hello --type streamable_http http://127.0.0.1:8002/mcp
+mcptunnel check
+kill %1
+```
+
+`mcptunnel check` calls `tools/list` through the full daemon stack and prints each discovered tool. A working transport shows `hello` in the output.
 
 ---
 
