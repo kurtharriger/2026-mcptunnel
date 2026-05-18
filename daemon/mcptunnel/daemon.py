@@ -257,7 +257,17 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
         http_base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
         health_url = f"{http_base}/{reg_id}/{key_id}/health?key={cfg['auth_key']}"
 
-    mcp = FastMCP("mcptunnel")
+    hostname = socket.gethostname()
+    if servers:
+        server_lines = "\n".join(
+            f"  - {s['name']}: {s.get('description', '(no description)')}"
+            for s in servers
+        )
+        instructions = f"Tunnel to {hostname}. Available MCP servers:\n{server_lines}"
+    else:
+        instructions = f"Tunnel to {hostname}. No MCP servers are currently configured."
+
+    mcp = FastMCP("mcptunnel", instructions=instructions)
 
     async def _health_data() -> dict[str, Any]:
         """Shared logic for both the MCP tool and the REST /health endpoint."""

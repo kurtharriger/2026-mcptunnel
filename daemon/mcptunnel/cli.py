@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg_mod
 from . import daemon as daemon_mod
@@ -67,6 +68,8 @@ def main() -> None:
                          help="Command to run (stdio) or URL to connect to (sse/streamable_http)")
     add_cmd.add_argument("args", nargs=argparse.REMAINDER, default=[], metavar="ARG",
                          help="Arguments passed to the command (stdio only)")
+    add_cmd.add_argument("--description", default=None, metavar="TEXT",
+                         help="Human-readable description of this server (shown in LLM instructions)")
 
     rm_cmd = server_sub.add_parser("remove", help="Remove an MCP server by name")
     rm_cmd.add_argument("name", help="Server name to remove")
@@ -126,7 +129,8 @@ def main() -> None:
                         endpoint = " ".join([s["command"]] + s.get("args", []))
                     else:
                         endpoint = s.get("url", "")
-                    print(f"{s['name']}\t{stype}\t{endpoint}", flush=True)
+                    desc = f"\t{s['description']}" if s.get("description") else ""
+                    print(f"{s['name']}\t{stype}\t{endpoint}{desc}", flush=True)
         elif args.server_command == "add":
             servers = cfg.setdefault("servers", [])
             if any(s["name"] == args.name for s in servers):
@@ -134,9 +138,11 @@ def main() -> None:
                 sys.exit(1)
             stype = args.server_type
             if stype == "stdio":
-                entry = {"name": args.name, "type": "stdio", "command": args.exec_command, "args": args.args}
+                entry: dict[str, Any] = {"name": args.name, "type": "stdio", "command": args.exec_command, "args": args.args}
             else:
                 entry = {"name": args.name, "type": stype, "url": args.exec_command}
+            if args.description:
+                entry["description"] = args.description
             servers.append(entry)
             cfg_mod.save(cfg, args.config)
             print(f"Added server '{args.name}'.", file=sys.stderr)

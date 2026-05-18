@@ -7,7 +7,7 @@ Structure:
     {
       "auth_key": "<64-hex>",           # MCP access key — shared with clients, appears in URLs
       "registration_key": "<64-hex>",   # daemon ownership secret — Bearer token, never in a URL
-      "servers": [...],                 # local MCP backends to expose
+      "servers": [...],                 # local MCP backends to expose; each entry may include optional "description"
       "serve": {                        # optional — run a local HTTP MCP server
         "host": "127.0.0.1",
         "port": 3222
