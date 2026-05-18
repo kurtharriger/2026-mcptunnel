@@ -36,10 +36,19 @@ You can use a pre-existing hosted relay (e.g. `wss://tunnel.kurtharriger.com`) a
 
 ### 2. Install the daemon
 
+**General use** — installs `mcptunnel` as a global command:
 ```bash
 cd daemon
-uv sync          # or: pip install .
+uv tool install .
 ```
+
+**Developers** — editable install so source changes take effect immediately without reinstalling:
+```bash
+cd daemon
+uv tool install --editable .
+```
+
+> **Note:** the PATH available in your current shell is captured at `service install` time and baked into the launchd plist. If you later install tools in new locations (e.g. a new `uv` or `node`), re-run `mcptunnel service install` to update it.
 
 ### 3. Configure
 
@@ -52,7 +61,8 @@ Prompts for access mode: local only (localhost) or remote tunnel. Keys are gener
 ### 4. Add MCP servers
 
 ```bash
-mcptunnel server add myserver --command uv --args run myserver
+mcptunnel server add myserver uv run myserver      # stdio (subprocess)
+mcptunnel server add myserver --type sse https://example.com/sse   # SSE
 mcptunnel server list
 ```
 
@@ -119,7 +129,8 @@ https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 | `mcptunnel run --tunnel` | Tunnel relay only |
 | `mcptunnel run --port N` | Override local server port |
 | `mcptunnel server list` | List configured MCP backends |
-| `mcptunnel server add <name> --command <cmd> --args ...` | Add an MCP backend |
+| `mcptunnel server add NAME CMD [ARGS...]` | Add a stdio MCP backend |
+| `mcptunnel server add --type sse\|streamable_http NAME URL` | Add a remote MCP backend |
 | `mcptunnel server remove <name>` | Remove an MCP backend |
 | `mcptunnel check [--json]` | Validate config, list available tools, exit |
 | `mcptunnel url [--json]` | Print configured MCP URLs |
@@ -127,6 +138,7 @@ https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 | `mcptunnel service uninstall` | Stop and remove the launchd service |
 | `mcptunnel service start` | Start the service (waits until ready) |
 | `mcptunnel service stop` | Stop the service |
+| `mcptunnel service reload` | Re-read config without restarting (sends SIGHUP) |
 | `mcptunnel service status` | Show whether the service is running |
 | `mcptunnel service logs [-f]` | Show recent log output; `-f` to follow |
 
@@ -141,6 +153,7 @@ mcptunnel service logs      # recent output
 mcptunnel service logs -f   # follow live output
 mcptunnel service stop      # stop without uninstalling
 mcptunnel service start     # start again
+mcptunnel service reload    # reload config after server add/remove (no restart)
 mcptunnel service uninstall # remove completely
 ```
 
