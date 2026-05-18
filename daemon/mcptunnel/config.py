@@ -94,6 +94,13 @@ def load(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     return cfg
 
 
+def save(cfg: dict[str, Any], path: Path = DEFAULT_CONFIG_PATH) -> None:
+    """Write config to disk, preserving permissions."""
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(path, 0o600)
+
+
 def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     """
     Interactive setup — generates auth_key + registration_key, prompts for serve/tunnel config.

@@ -49,6 +49,20 @@ def main() -> None:
     run_cmd.add_argument("--port", type=int, help="Local server port (default: from config or 3222)")
     run_cmd.add_argument("--host", help="Local server host (default: from config or 127.0.0.1)")
 
+    server_cmd = sub.add_parser("server", help="Manage configured MCP servers")
+    server_sub = server_cmd.add_subparsers(dest="server_command")
+
+    server_sub.add_parser("list", help="List configured MCP servers")
+
+    add_cmd = server_sub.add_parser("add", help="Add an MCP server")
+    add_cmd.add_argument("name", help="Server name (used as tool prefix when multiple servers)")
+    add_cmd.add_argument("--command", dest="exec_command", required=True, help="Command to run the server")
+    add_cmd.add_argument("--args", nargs=argparse.REMAINDER, default=[], metavar="ARG",
+                         help="Arguments for the command (everything after --args is passed through)")
+
+    rm_cmd = server_sub.add_parser("remove", help="Remove an MCP server by name")
+    rm_cmd.add_argument("name", help="Server name to remove")
+
     check_cmd = sub.add_parser("check", help="Validate config and list available tools, then exit")
     check_cmd.add_argument("--json", dest="output_json", action="store_true", help="Output as JSON")
 
@@ -75,6 +89,38 @@ def main() -> None:
         except (ValueError, KeyboardInterrupt) as e:
             print(f"\nAborted: {e}", file=sys.stderr)
             sys.exit(1)
+
+    # --- server: manage MCP backends ---
+    elif command == "server":
+        if not args.server_command:
+            print("Usage: mcptunnel server {list,add,remove}", file=sys.stderr)
+            sys.exit(1)
+        cfg = _load_or_exit(args.config)
+        if args.server_command == "list":
+            servers = cfg.get("servers", [])
+            if not servers:
+                print("No servers configured.", file=sys.stderr)
+            else:
+                for s in servers:
+                    parts = [s["command"]] + s.get("args", [])
+                    print(f"{s['name']}\t{' '.join(parts)}", flush=True)
+        elif args.server_command == "add":
+            servers = cfg.setdefault("servers", [])
+            if any(s["name"] == args.name for s in servers):
+                print(f"Server '{args.name}' already exists. Remove it first.", file=sys.stderr)
+                sys.exit(1)
+            servers.append({"name": args.name, "command": args.exec_command, "args": args.args})
+            cfg_mod.save(cfg, args.config)
+            print(f"Added server '{args.name}'.", file=sys.stderr)
+        elif args.server_command == "remove":
+            servers = cfg.get("servers", [])
+            before = len(servers)
+            cfg["servers"] = [s for s in servers if s["name"] != args.name]
+            if len(cfg["servers"]) == before:
+                print(f"No server named '{args.name}'.", file=sys.stderr)
+                sys.exit(1)
+            cfg_mod.save(cfg, args.config)
+            print(f"Removed server '{args.name}'.", file=sys.stderr)
 
     # --- run: serve and/or tunnel ---
     elif command == "run":
