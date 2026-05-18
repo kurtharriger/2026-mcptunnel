@@ -163,7 +163,21 @@ The ASGI app returned by `mcp.http_app(stateless_http=True)` uses a `StreamableH
 ```
 RuntimeError: Task group is not initialized. Make sure to use run().
 ```
-**Fix:** wrap everything in `async with app.router.lifespan_context(app):` before making any requests. For the daemon, this wraps the entire relay loop so the app stays live for the daemon's lifetime.
+The daemon manages lifespan via `_start_lifespan(app)` (daemon.py), which runs `app.router.lifespan_context(app)` in a background task and returns `(task, stop_event)`. This allows the lifespan to be started, transferred to a new app instance, and stopped independently of the relay loop or uvicorn — necessary for hot-reload. Uvicorn is given `lifespan="off"` so it doesn't also try to manage lifespan.
+
+### Hot-reload without dropping connections (_AppHolder + _CallCounter)
+The naive SIGHUP handler (cancel tasks → rebuild app → restart) causes the tunnel WebSocket to disconnect and reconnect, and any in-flight tool call is cancelled. For a user whose LLM is mid-way through a long operation (install, download, multi-step task), this is disruptive.
+
+The solution is a **blue-green swap** pattern:
+1. Build the new app while the old one keeps serving (no gap).
+2. Start the new app's lifespan (`_start_lifespan`) so it's ready before any requests reach it.
+3. `_AppHolder.swap()` atomically replaces the inner app reference. New requests immediately use the new app. The WebSocket and HTTP port are unaffected.
+4. `await old_counter.drain()` — wait for every call that was dispatched to the old app to complete. This is what makes the swap safe for long-running tools.
+5. Stop the old app's lifespan. At this point no requests are using it, so the session manager shuts down cleanly.
+
+**Why _CallCounter is needed:** fastmcp's `StreamableHTTPSessionManager` runs each request inside an anyio task group. When the lifespan shuts down, the task group exits and cancels any running tasks. Without draining, a tool call mid-execution would be cancelled the moment we stop the old lifespan — even though it was already handed off to the old app and the new app was taking new requests.
+
+**Why the counter is race-free:** asyncio is single-threaded. There is no await between capturing `self._app`/`self._counter` and calling `counter.inc()` in `_AppHolder.__call__`, so no call can slip through untracked. `_CallCounter.drain()` checks the count and sets up the event without any yield point between them, so no dec() can be missed.
 
 ### fastmcp responses are SSE even in stateless mode
 `stateless_http=True` does not mean JSON responses. The server still returns `Content-Type: text/event-stream` with `event: message\r\ndata: {...}\r\n\r\n` format. The relay must pass both the body text and the `content-type: text/event-stream` header through unchanged. MCP clients (claude.ai) know how to parse SSE; the relay does not need to.

@@ -256,11 +256,12 @@ async def _run(cfg: dict, cfg_path: Path, run_serve: bool, run_tunnel: bool) -> 
     Run serve and/or tunnel concurrently. On SIGHUP, hot-reloads the MCP app
     without dropping the HTTP server port or WebSocket tunnel connection.
 
-    Hot-reload sequence:
-      1. Build new app with updated config (backends start while old app keeps serving)
-      2. Start new app's lifespan (session manager initialised)
-      3. Atomically swap the _AppHolder (new requests use new app immediately)
-      4. Stop old app's lifespan (in-flight requests drain naturally)
+    Hot-reload sequence (see CLAUDE.md for full rationale):
+      1. Build new app while old app keeps serving (no gap)
+      2. Start new app's lifespan so it's ready before any requests reach it
+      3. _AppHolder.swap() — new requests use new app; WebSocket and port unaffected
+      4. old_counter.drain() — wait for pre-swap calls to finish (protects long-running tools)
+      5. Stop old lifespan — safe because no requests are in-flight against it
 
     The serve port and tunnel WebSocket stay alive throughout; clients see no interruption.
     """
