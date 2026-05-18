@@ -143,13 +143,15 @@ def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         json.dump(cfg, f, indent=2)
     os.chmod(path, 0o600)  # auth_key and registration_key are sensitive
 
-    print(f"\nConfig written to {path}")
+    import sys
+    print(f"Config written to {path}", file=sys.stderr)
     print_urls(cfg)
     return cfg
 
 
 def print_urls(cfg: dict[str, Any]) -> None:
-    """Print all configured MCP URLs."""
+    """Print configured MCP URLs — one URL per line to stdout, labels to stderr."""
+    import sys
     reg_id = derive_registration_id(cfg["registration_key"])
     key_id = derive_key_id(cfg["auth_key"])
     path = f"/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
@@ -159,11 +161,11 @@ def print_urls(cfg: dict[str, Any]) -> None:
         host = s.get("host", "127.0.0.1")
         port = s.get("port", 3222)
         display = "localhost" if host == "127.0.0.1" else host
-        print(f"\nLocal MCP URL (Claude Code / Cursor / Codex):")
-        print(f"  http://{display}:{port}{path}")
+        print("Local MCP URL:", file=sys.stderr)
+        print(f"http://{display}:{port}{path}", flush=True)
 
     if "tunnel" in cfg:
         t = cfg["tunnel"]
         http_base = t["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
-        print(f"\nRemote MCP URL (claude.ai / chatgpt):")
-        print(f"  {http_base}{path}")
+        print("Remote MCP URL:", file=sys.stderr)
+        print(f"{http_base}{path}", flush=True)

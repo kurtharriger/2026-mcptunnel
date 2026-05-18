@@ -74,7 +74,10 @@ async def run(cfg: dict[str, Any]) -> None:
     http_base = relay_url.replace("wss://", "https://").replace("ws://", "http://")
     mcp_url = f"{http_base}/{registration_id}/{key_id}/mcp?key={auth_key}"
 
-    print(f"\nTunnel MCP URL (add to claude.ai → Settings → MCP Servers):\n  {mcp_url}\n")
+    import sys
+    print(f"Tunnel MCP URL:", file=sys.stderr)
+    print(mcp_url, flush=True)
+    print(file=sys.stderr)
 
     # Local-only health data — no relay call, used to respond to health_request from relay.
     async def local_health() -> dict[str, Any]:

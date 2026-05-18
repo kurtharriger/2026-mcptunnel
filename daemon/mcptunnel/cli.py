@@ -65,10 +65,10 @@ def main() -> None:
         try:
             cfg_mod.init(args.config)
         except FileExistsError as e:
-            print(f"Error: {e}\nDelete it or pass --config to use a different path.")
+            print(f"Error: {e}\nDelete it or pass --config to use a different path.", file=sys.stderr)
             sys.exit(1)
         except (ValueError, KeyboardInterrupt) as e:
-            print(f"\nAborted: {e}")
+            print(f"\nAborted: {e}", file=sys.stderr)
             sys.exit(1)
 
     # --- start: run serve + tunnel based on config ---
@@ -77,13 +77,13 @@ def main() -> None:
         has_serve = "serve" in cfg
         has_tunnel = "tunnel" in cfg
         if not has_serve and not has_tunnel:
-            print("Nothing to start — add a 'serve' and/or 'tunnel' section to config.")
-            print(f"Edit {args.config} or run: mcptunnel init")
+            print("Nothing to start — add a 'serve' and/or 'tunnel' section to config.", file=sys.stderr)
+            print(f"Edit {args.config} or run: mcptunnel init", file=sys.stderr)
             sys.exit(1)
         try:
             asyncio.run(_run_start(cfg))
         except KeyboardInterrupt:
-            print("\nStopped.")
+            print("\nStopped.", file=sys.stderr)
 
     # --- serve: local HTTP only ---
     elif command == "serve":
@@ -92,10 +92,10 @@ def main() -> None:
             cfg = cfg_mod.load(args.config)
         except FileNotFoundError:
             cfg = {"auth_key": _secrets.token_hex(32), "registration_key": _secrets.token_hex(32), "servers": []}
-            print("\nNo config found — starting ephemeral session (keys will not be saved).")
+            print("\nNo config found — starting ephemeral session (keys will not be saved).", file=sys.stderr)
         except (ValueError, KeyError) as e:
-            print(f"Config error: {e}")
-            print(f"Fix {args.config} or delete it to start an ephemeral session.")
+            print(f"Config error: {e}", file=sys.stderr)
+            print(f"Fix {args.config} or delete it to start an ephemeral session.", file=sys.stderr)
             sys.exit(1)
         serve_cfg = cfg.get("serve", {})
         host = getattr(args, "host", None) or serve_cfg.get("host", "127.0.0.1")
@@ -105,23 +105,23 @@ def main() -> None:
         reg_id = derive_registration_id(cfg["registration_key"])
         key_id = derive_key_id(cfg["auth_key"])
         mcp_url = f"http://{display}:{port}/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
-        print(f"\nLocal MCP server: {mcp_url}")
-        print(f'Add to .mcp.json: {{"type":"http","url":"{mcp_url}"}}\n')
+        print(mcp_url, flush=True)
+        print(f'Add to .mcp.json: {{"type":"http","url":"{mcp_url}"}}\n', file=sys.stderr)
         try:
             asyncio.run(_run_serve(cfg, host, port))
         except KeyboardInterrupt:
-            print("\nStopped.")
+            print("\nStopped.", file=sys.stderr)
 
     # --- daemon: tunnel relay only ---
     elif command == "daemon":
         cfg = _load_or_exit(args.config)
         if "tunnel" not in cfg:
-            print("No 'tunnel' section in config. Run 'mcptunnel init' to configure one.")
+            print("No 'tunnel' section in config. Run 'mcptunnel init' to configure one.", file=sys.stderr)
             sys.exit(1)
         try:
             asyncio.run(daemon_mod.run(cfg))
         except KeyboardInterrupt:
-            print("\nStopped.")
+            print("\nStopped.", file=sys.stderr)
 
     # --- check: validate config and list tools ---
     elif command == "check":
@@ -129,7 +129,7 @@ def main() -> None:
         try:
             asyncio.run(_run_check(cfg))
         except KeyboardInterrupt:
-            print("\nInterrupted.")
+            print("\nInterrupted.", file=sys.stderr)
 
     # --- url: print configured URLs ---
     elif command == "url":
@@ -177,17 +177,17 @@ async def _run_check(cfg: dict) -> None:
     key_id = derive_key_id(cfg["auth_key"])
     path = f"/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
 
-    print("\nChecking mcptunnel config…")
+    print("Checking mcptunnel config…", file=sys.stderr)
     if "serve" in cfg:
         s = cfg["serve"]
         host = s.get("host", "127.0.0.1")
         display = "localhost" if host == "127.0.0.1" else host
-        print(f"  serve:  http://{display}:{s.get('port', 3222)}{path}")
+        print(f"  serve:  http://{display}:{s.get('port', 3222)}{path}", file=sys.stderr)
     if "tunnel" in cfg:
         base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
-        print(f"  tunnel: {base}{path}")
+        print(f"  tunnel: {base}{path}", file=sys.stderr)
 
-    print("\nStarting MCP app…")
+    print("Starting MCP app…", file=sys.stderr)
     app = await daemon_mod.build_app(cfg, time.time())
 
     async with app.router.lifespan_context(app):
@@ -211,14 +211,14 @@ async def _run_check(cfg: dict) -> None:
             tools = result.get("tools", [])
             break
 
-    print(f"  OK — {len(tools)} tool(s) available:\n")
+    print(f"OK — {len(tools)} tool(s) available:", file=sys.stderr)
     for t in tools:
         src = "[built-in]" if t["name"].startswith("mcptunnel") else ""
-        print(f"    ✓  {t['name']}  {src}")
+        print(f"  {t['name']}  {src}", flush=True)
 
     if not cfg.get("servers"):
-        print("\n  No backend servers configured yet.")
-    print("\nConfig looks good.")
+        print("No backend servers configured yet.", file=sys.stderr)
+    print("Config looks good.", file=sys.stderr)
 
 
 # ---------- Helpers ----------
@@ -229,10 +229,10 @@ def _load_or_exit(path: Path, allow_missing: bool = False) -> dict | None:
     except FileNotFoundError:
         if allow_missing:
             return None
-        print(f"Config not found at {path}\nRun: mcptunnel init")
+        print(f"Config not found at {path}\nRun: mcptunnel init", file=sys.stderr)
         sys.exit(1)
     except (ValueError, KeyError) as e:
-        print(f"Config error: {e}")
+        print(f"Config error: {e}", file=sys.stderr)
         sys.exit(1)
 
 
