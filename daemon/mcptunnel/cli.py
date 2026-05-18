@@ -47,8 +47,11 @@ def main() -> None:
     serve_cmd.add_argument("--host", help="Host override (default: from config or 127.0.0.1)")
 
     sub.add_parser("tunnel", help="Tunnel relay only — connects to relay service")
-    sub.add_parser("check", help="Validate config and list available tools, then exit")
-    sub.add_parser("url", help="Print configured MCP URLs")
+    check_cmd = sub.add_parser("check", help="Validate config and list available tools, then exit")
+    check_cmd.add_argument("--json", dest="output_json", action="store_true", help="Output as JSON")
+
+    url_cmd = sub.add_parser("url", help="Print configured MCP URLs")
+    url_cmd.add_argument("--json", dest="output_json", action="store_true", help="Output as JSON")
 
     args = parser.parse_args()
 
@@ -127,14 +130,17 @@ def main() -> None:
     elif command == "check":
         cfg = _load_or_exit(args.config)
         try:
-            asyncio.run(_run_check(cfg))
+            asyncio.run(_run_check(cfg, args.output_json))
         except KeyboardInterrupt:
             print("\nInterrupted.", file=sys.stderr)
 
     # --- url: print configured URLs ---
     elif command == "url":
         cfg = _load_or_exit(args.config)
-        cfg_mod.print_urls(cfg)
+        if args.output_json:
+            cfg_mod.print_urls_json(cfg)
+        else:
+            cfg_mod.print_urls(cfg)
 
 
 # ---------- Async runners ----------
@@ -168,26 +174,27 @@ async def _run_serve(cfg: dict, host: str, port: int, start_time: float | None =
     await server.serve()
 
 
-async def _run_check(cfg: dict) -> None:
+async def _run_check(cfg: dict, output_json: bool = False) -> None:
     """Build the app, list available tools, and exit."""
     import httpx, json as _json
 
-    from .config import derive_registration_id, derive_key_id
+    from .config import derive_registration_id, derive_key_id, build_urls
     reg_id = derive_registration_id(cfg["registration_key"])
     key_id = derive_key_id(cfg["auth_key"])
     path = f"/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
 
-    print("Checking mcptunnel config…", file=sys.stderr)
-    if "serve" in cfg:
-        s = cfg["serve"]
-        host = s.get("host", "127.0.0.1")
-        display = "localhost" if host == "127.0.0.1" else host
-        print(f"  serve:  http://{display}:{s.get('port', 3222)}{path}", file=sys.stderr)
-    if "tunnel" in cfg:
-        base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
-        print(f"  tunnel: {base}{path}", file=sys.stderr)
+    if not output_json:
+        print("Checking mcptunnel config…", file=sys.stderr)
+        if "serve" in cfg:
+            s = cfg["serve"]
+            host = s.get("host", "127.0.0.1")
+            display = "localhost" if host == "127.0.0.1" else host
+            print(f"  serve:  http://{display}:{s.get('port', 3222)}{path}", file=sys.stderr)
+        if "tunnel" in cfg:
+            base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
+            print(f"  tunnel: {base}{path}", file=sys.stderr)
+        print("Starting MCP app…", file=sys.stderr)
 
-    print("Starting MCP app…", file=sys.stderr)
     app = await daemon_mod.build_app(cfg, time.time())
 
     async with app.router.lifespan_context(app):
@@ -211,14 +218,21 @@ async def _run_check(cfg: dict) -> None:
             tools = result.get("tools", [])
             break
 
-    print(f"OK — {len(tools)} tool(s) available:", file=sys.stderr)
-    for t in tools:
-        src = "[built-in]" if t["name"].startswith("mcptunnel") else ""
-        print(f"  {t['name']}  {src}", flush=True)
-
-    if not cfg.get("servers"):
-        print("No backend servers configured yet.", file=sys.stderr)
-    print("Config looks good.", file=sys.stderr)
+    if output_json:
+        import json as _json2
+        print(_json2.dumps({
+            "valid": True,
+            "urls": build_urls(cfg),
+            "tools": [{"name": t["name"], "description": t.get("description", "")} for t in tools],
+        }), flush=True)
+    else:
+        print(f"OK — {len(tools)} tool(s) available:", file=sys.stderr)
+        for t in tools:
+            src = "[built-in]" if t["name"].startswith("mcptunnel") else ""
+            print(f"  {t['name']}  {src}", flush=True)
+        if not cfg.get("servers"):
+            print("No backend servers configured yet.", file=sys.stderr)
+        print("Config looks good.", file=sys.stderr)
 
 
 # ---------- Helpers ----------

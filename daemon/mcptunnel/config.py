@@ -149,6 +149,30 @@ def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     return cfg
 
 
+def build_urls(cfg: dict[str, Any]) -> dict[str, str]:
+    """Return configured MCP URLs as a dict with 'local' and/or 'tunnel' keys."""
+    reg_id = derive_registration_id(cfg["registration_key"])
+    key_id = derive_key_id(cfg["auth_key"])
+    path = f"/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
+    urls: dict[str, str] = {}
+    if "serve" in cfg:
+        s = cfg["serve"]
+        host = s.get("host", "127.0.0.1")
+        display = "localhost" if host == "127.0.0.1" else host
+        urls["local"] = f"http://{display}:{s.get('port', 3222)}{path}"
+    if "tunnel" in cfg:
+        t = cfg["tunnel"]
+        http_base = t["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
+        urls["tunnel"] = f"{http_base}{path}"
+    return urls
+
+
+def print_urls_json(cfg: dict[str, Any]) -> None:
+    """Print configured MCP URLs as JSON to stdout."""
+    import json, sys
+    print(json.dumps(build_urls(cfg)), flush=True)
+
+
 def print_urls(cfg: dict[str, Any]) -> None:
     """Print configured MCP URLs — one URL per line to stdout, labels to stderr."""
     import sys
