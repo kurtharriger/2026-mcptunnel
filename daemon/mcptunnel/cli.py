@@ -5,7 +5,7 @@ Commands:
   mcptunnel init        — interactive setup, writes ~/.mcptunnel/config.json
   mcptunnel start       — run everything enabled in config (default command)
   mcptunnel serve       — local HTTP MCP server only (no relay)
-  mcptunnel daemon      — tunnel relay only (no local server)
+  mcptunnel tunnel      — tunnel relay only (no local server)
   mcptunnel check       — validate config, list available tools, exit
   mcptunnel url         — print configured MCP URLs
 """
@@ -46,7 +46,7 @@ def main() -> None:
     serve_cmd.add_argument("port", nargs="?", type=int, help="Port override (default: from config or 3222)")
     serve_cmd.add_argument("--host", help="Host override (default: from config or 127.0.0.1)")
 
-    sub.add_parser("daemon", help="Tunnel relay only — connects to relay service")
+    sub.add_parser("tunnel", help="Tunnel relay only — connects to relay service")
     sub.add_parser("check", help="Validate config and list available tools, then exit")
     sub.add_parser("url", help="Print configured MCP URLs")
 
@@ -112,8 +112,8 @@ def main() -> None:
         except KeyboardInterrupt:
             print("\nStopped.", file=sys.stderr)
 
-    # --- daemon: tunnel relay only ---
-    elif command == "daemon":
+    # --- tunnel: relay only ---
+    elif command == "tunnel":
         cfg = _load_or_exit(args.config)
         if "tunnel" not in cfg:
             print("No 'tunnel' section in config. Run 'mcptunnel init' to configure one.", file=sys.stderr)
