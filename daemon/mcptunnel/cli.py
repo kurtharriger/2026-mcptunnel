@@ -330,7 +330,8 @@ async def _run(cfg: dict, cfg_path: Path, run_serve: bool, run_tunnel: bool) -> 
                 if run_serve:
                     new_app = await daemon_mod.build_app(new_cfg, new_start, add_key_auth=True)
                     new_lt, new_stop = await daemon_mod._start_lifespan(new_app)
-                    serve_holder.swap(new_app)
+                    _, old_counter = serve_holder.swap(new_app)
+                    await old_counter.drain()  # wait for pre-swap requests to finish
                     serve_stop.set()
                     await serve_lt
                     serve_lt, serve_stop = new_lt, new_stop
@@ -338,7 +339,8 @@ async def _run(cfg: dict, cfg_path: Path, run_serve: bool, run_tunnel: bool) -> 
                 if run_tunnel:
                     new_app = await daemon_mod.build_app(new_cfg, new_start)
                     new_lt, new_stop = await daemon_mod._start_lifespan(new_app)
-                    tunnel_holder.swap(new_app)
+                    _, old_counter = tunnel_holder.swap(new_app)
+                    await old_counter.drain()  # wait for pre-swap requests to finish
                     tunnel_stop.set()
                     await tunnel_lt
                     tunnel_lt, tunnel_stop = new_lt, new_stop

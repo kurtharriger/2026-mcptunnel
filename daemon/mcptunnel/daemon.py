@@ -50,27 +50,71 @@ _VERSION = "0.1.0"
 
 # ---------- Hot-swap app holder ----------
 
+class _CallCounter:
+    """
+    Active-call counter for one app generation. Used by _AppHolder to track
+    when all pre-swap calls have finished so the old lifespan can be stopped
+    safely without cancelling in-flight requests.
+
+    All inc/dec/drain operations run on the asyncio event loop (single thread),
+    so there are no race conditions between the count check and event setup.
+    """
+
+    def __init__(self) -> None:
+        self._count = 0
+        self._event: asyncio.Event | None = None
+
+    def inc(self) -> None:
+        self._count += 1
+
+    def dec(self) -> None:
+        self._count -= 1
+        if self._count == 0 and self._event is not None:
+            self._event.set()
+            self._event = None
+
+    async def drain(self) -> None:
+        """Wait until all tracked calls have completed."""
+        if self._count == 0:
+            return
+        self._event = asyncio.Event()
+        await self._event.wait()
+
+
 class _AppHolder:
     """
     Mutable ASGI app wrapper for hot-swapping the inner app without restarting
     uvicorn or the tunnel WebSocket.
 
-    Pass to uvicorn with lifespan="off" and manage the inner app's lifespan
-    via _start_lifespan(). Call swap() once the new app's lifespan is running.
-    In-flight requests are unaffected — they already have a reference to the
-    specific inner app coroutine that was running when the request started.
+    Each call captures the current inner app and its counter at invocation time,
+    so in-flight requests continue with the old app even after swap() is called.
+    swap() returns the old counter; await its drain() before stopping the old
+    lifespan to ensure no in-flight requests are cancelled mid-execution.
     """
 
     def __init__(self, app: Any) -> None:
         self._app = app
+        self._counter = _CallCounter()
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        await self._app(scope, receive, send)
+        app = self._app
+        counter = self._counter  # capture both at call start; swap() won't affect them
+        counter.inc()
+        try:
+            await app(scope, receive, send)
+        finally:
+            counter.dec()
 
-    def swap(self, new_app: Any) -> Any:
-        """Atomically replace inner app. Returns old app."""
-        old, self._app = self._app, new_app
-        return old
+    def swap(self, new_app: Any) -> tuple[Any, _CallCounter]:
+        """
+        Atomically replace inner app. Returns (old_app, old_counter).
+        Await old_counter.drain() before stopping the old app's lifespan.
+        """
+        old_app = self._app
+        old_counter = self._counter
+        self._app = new_app
+        self._counter = _CallCounter()
+        return old_app, old_counter
 
 
 async def _start_lifespan(app: Any) -> tuple[asyncio.Task, asyncio.Event]:
