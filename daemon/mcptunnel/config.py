@@ -103,56 +103,42 @@ def save(cfg: dict[str, Any], path: Path = DEFAULT_CONFIG_PATH) -> None:
 
 def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     """
-    Interactive setup — generates auth_key + registration_key, prompts for serve/tunnel config.
-    Writes config to disk and prints the resulting URLs. Returns the written config.
+    Interactive setup — generates keys, prompts for access mode (local or tunnel).
+    Writes config to disk and prints the MCP URL. Returns the written config.
     """
     if path.exists():
         raise FileExistsError(f"Config already exists at {path}")
 
+    import sys
     cfg: dict[str, Any] = {
         "auth_key": secrets.token_hex(32),
         "registration_key": secrets.token_hex(32),
         "servers": [],
     }
 
-    # --- Serve ---
-    print("\nLocal HTTP server (Claude Code, Cursor, Codex on this machine or LAN/tailscale):")
-    if input("  Enable local server? [Y/n]: ").strip().lower() != "n":
-        host_input = input("  Host [127.0.0.1 = localhost only, 0.0.0.0 = all interfaces]: ").strip()
-        port_input = input("  Port [3222]: ").strip()
-        cfg["serve"] = {
-            "host": host_input or "127.0.0.1",
-            "port": int(port_input) if port_input.isdigit() else 3222,
-        }
+    print("Generating keys...", file=sys.stderr)
+    print(file=sys.stderr)
+    print("Where will you access MCP tools from?", file=sys.stderr)
+    print("  [1] This machine only  (Claude Code, Cursor — localhost)", file=sys.stderr)
+    print("  [2] Remote clients     (claude.ai, chatgpt — via relay tunnel)", file=sys.stderr)
 
-    # --- Tunnel ---
-    print("\nTunnel relay (remote access via claude.ai / chatgpt without opening ports):")
-    if input("  Register with a relay? [Y/n]: ").strip().lower() != "n":
-        relay_url_input = input("  Relay URL [wss://tunnel.kurtharriger.com]: ").strip()
-        cfg["tunnel"] = {
-            "relay_url": relay_url_input or "wss://tunnel.kurtharriger.com",
-        }
-
-    # --- Servers ---
-    print("\nAdd your first MCP server (blank to skip — edit config later):")
-    name = input("  Server name: ").strip()
-    if name:
-        command = input("  Command: ").strip()
-        args_raw = input("  Args (space-separated, or blank): ").strip()
-        cfg["servers"].append({
-            "name": name,
-            "command": command,
-            "args": args_raw.split() if args_raw else [],
-        })
+    choice = input("Choice [1]: ").strip() or "1"
+    if choice == "2":
+        relay_input = input("  Relay URL [wss://tunnel.kurtharriger.com]: ").strip()
+        cfg["tunnel"] = {"relay_url": relay_input or "wss://tunnel.kurtharriger.com"}
+    else:
+        cfg["serve"] = {"host": "127.0.0.1", "port": 3222}
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2)
     os.chmod(path, 0o600)  # auth_key and registration_key are sensitive
 
-    import sys
-    print(f"Config written to {path}", file=sys.stderr)
+    print(f"\nConfig written to {path}", file=sys.stderr)
     print_urls(cfg)
+    print(file=sys.stderr)
+    print("Add MCP servers:  mcptunnel server add", file=sys.stderr)
+    print("Start:            mcptunnel run", file=sys.stderr)
     return cfg
 
 
