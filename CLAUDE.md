@@ -149,6 +149,7 @@ Pending requests live in-memory in the DO. If the DO hibernates mid-request, pro
 | `mcptunnel service uninstall` | Unload the service and delete the plist. |
 | `mcptunnel service start\|stop` | Start or stop the loaded service. |
 | `mcptunnel service status` | Show whether the service is running and its PID. |
+| `mcptunnel service reload` | Send SIGHUP — daemon re-reads config without restarting. |
 | `mcptunnel service logs [-f]` | Print recent stderr log; `-f` follows like `tail -f`. |
 
 All data output goes to stdout; all prose, warnings, and logs go to stderr. `--json` on `url` and `check` emits structured JSON for agent/script use.

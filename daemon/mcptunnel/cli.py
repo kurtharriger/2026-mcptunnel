@@ -8,7 +8,7 @@ Commands:
   mcptunnel run --tunnel — tunnel relay only (no local server)
   mcptunnel check       — validate config, list available tools, exit
   mcptunnel url         — print configured MCP URLs
-  mcptunnel service install|uninstall|start|stop|status|logs  — macOS launchd management
+  mcptunnel service install|uninstall|start|stop|reload|status|logs  — macOS launchd management
 """
 
 import argparse
@@ -83,6 +83,7 @@ def main() -> None:
     svc_sub.add_parser("uninstall", help="Unload the service and remove the plist")
     svc_sub.add_parser("start", help="Start the service (must be installed)")
     svc_sub.add_parser("stop", help="Stop the service")
+    svc_sub.add_parser("reload", help="Reload config without restarting (sends SIGHUP)")
     svc_sub.add_parser("status", help="Show whether the service is running")
     logs_cmd = svc_sub.add_parser("logs", help="Show recent service log output")
     logs_cmd.add_argument("--follow", "-f", action="store_true", help="Follow log output (like tail -f)")
@@ -198,7 +199,7 @@ def main() -> None:
             print(f'Add to .mcp.json: {{"type":"http","url":"{local_url}"}}', file=sys.stderr)
 
         try:
-            asyncio.run(_run(cfg, run_serve=run_serve, run_tunnel=run_tunnel))
+            asyncio.run(_run(cfg, args.config, run_serve=run_serve, run_tunnel=run_tunnel))
         except KeyboardInterrupt:
             print("\nStopped.", file=sys.stderr)
 
@@ -234,6 +235,8 @@ def main() -> None:
             _svc_wait_ready(args.config)
         elif sc == "stop":
             _svc_stop()
+        elif sc == "reload":
+            _svc_reload()
         elif sc == "status":
             _svc_status()
         elif sc == "logs":
@@ -242,81 +245,110 @@ def main() -> None:
 
 # ---------- Async runners ----------
 
-async def _run(cfg: dict, run_serve: bool, run_tunnel: bool) -> None:
-    """Run serve and/or tunnel concurrently."""
-    tasks = []
-    start_time = time.time()
-    if run_serve:
-        s = cfg["serve"]
-        tasks.append(_run_serve(cfg, s.get("host", "127.0.0.1"), s.get("port", 3222), start_time=start_time))
-    if run_tunnel:
-        tasks.append(daemon_mod.run(cfg))
-    await asyncio.gather(*tasks)
+async def _run(cfg: dict, cfg_path: Path, run_serve: bool, run_tunnel: bool) -> None:
+    """
+    Run serve and/or tunnel concurrently, reloading config on SIGHUP.
 
+    On SIGHUP: stops running tasks, re-reads config from disk, restarts.
+    Uvicorn is stopped via server.should_exit; the tunnel task is cancelled
+    (CancelledError is a BaseException and bypasses the except-Exception in
+    daemon.run(), so cancellation propagates cleanly through the WS loop).
+    """
+    import signal as _signal
 
-async def _run_serve(cfg: dict, host: str, port: int, start_time: float | None = None) -> None:
-    """Start the local HTTP MCP server with key auth."""
-    import uvicorn
-    if start_time is None:
+    loop = asyncio.get_event_loop()
+    reload_event = asyncio.Event()
+    if hasattr(_signal, 'SIGHUP'):
+        loop.add_signal_handler(_signal.SIGHUP, reload_event.set)
+
+    current_cfg = cfg
+    while True:
+        reload_event.clear()
         start_time = time.time()
+        tasks: list[asyncio.Task] = []
+        uvicorn_servers = []
+
+        if run_serve:
+            s = current_cfg["serve"]
+            server, serve_coro = await _prepare_serve(current_cfg, s.get("host", "127.0.0.1"), s.get("port", 3222), start_time)
+            uvicorn_servers.append(server)
+            tasks.append(asyncio.create_task(serve_coro))
+        if run_tunnel:
+            tasks.append(asyncio.create_task(daemon_mod.run(current_cfg)))
+
+        wait_reload = asyncio.create_task(reload_event.wait())
+        done, pending = await asyncio.wait([*tasks, wait_reload], return_when=asyncio.FIRST_COMPLETED)
+
+        is_reload = reload_event.is_set()
+        wait_reload.cancel()
+        for srv in uvicorn_servers:
+            srv.should_exit = True
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+        if not is_reload:
+            break
+
+        import logging as _logging
+        _logging.getLogger(__name__).info("SIGHUP received — reloading config from %s", cfg_path)
+        try:
+            current_cfg = cfg_mod.load(cfg_path)
+            _logging.getLogger(__name__).info("Config reloaded (%d server(s)).", len(current_cfg.get("servers", [])))
+        except Exception as exc:
+            _logging.getLogger(__name__).warning("Config reload failed: %s — keeping current config", exc)
+
+
+async def _prepare_serve(cfg: dict, host: str, port: int, start_time: float) -> tuple:
+    """Build the ASGI app and uvicorn server. Returns (server, coroutine) without starting."""
+    import uvicorn
     # add_key_auth=True so requests need ?key=... — important for network/tailscale exposure
+    # Lifespan is managed by uvicorn; do NOT call lifespan_context manually here.
     app = await daemon_mod.build_app(cfg, start_time, add_key_auth=True)
-    # Let uvicorn manage the lifespan — do NOT call lifespan_context manually here.
-    # The lifespan scope flows: uvicorn → _WrappedApp → _KeyAuthMiddleware → inner fastmcp app.
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
-    await server.serve()
+    return server, server.serve()
 
 
 async def _run_check(cfg: dict, output_json: bool = False) -> None:
-    """Build the app, list available tools, and exit."""
+    """Query the running service for its tool list via the real HTTP endpoint."""
     import httpx, json as _json
+    from .config import build_urls
 
-    from .config import derive_registration_id, derive_key_id, build_urls
-    reg_id = derive_registration_id(cfg["registration_key"])
-    key_id = derive_key_id(cfg["auth_key"])
-    path = f"/{reg_id}/{key_id}/mcp?key={cfg['auth_key']}"
+    urls = build_urls(cfg)
+    # Prefer local serve (no network hop); fall back to tunnel
+    url = urls.get("local") or urls.get("tunnel")
+    if not url:
+        print("No serve or tunnel configured — nothing to check.", file=sys.stderr)
+        sys.exit(1)
 
     if not output_json:
-        print("Checking mcptunnel config…", file=sys.stderr)
-        if "serve" in cfg:
-            s = cfg["serve"]
-            host = s.get("host", "127.0.0.1")
-            display = "localhost" if host == "127.0.0.1" else host
-            print(f"  serve:  http://{display}:{s.get('port', 3222)}{path}", file=sys.stderr)
-        if "tunnel" in cfg:
-            base = cfg["tunnel"]["relay_url"].replace("wss://", "https://").replace("ws://", "http://")
-            print(f"  tunnel: {base}{path}", file=sys.stderr)
-        print("Starting MCP app…", file=sys.stderr)
+        print(f"Querying {url.split('?')[0]}…", file=sys.stderr)
 
-    app = await daemon_mod.build_app(cfg, time.time())
-
-    async with app.router.lifespan_context(app):
-        headers = {
-            "content-type": "application/json",
-            "accept": "application/json, text/event-stream",
-        }
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(
-                "/mcp",
+                url,
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-                headers=headers,
+                headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
             )
+    except httpx.ConnectError:
+        print(f"Cannot connect — is mcptunnel running?  (tried {url.split('?')[0]})", file=sys.stderr)
+        sys.exit(1)
 
-    # Parse SSE response
+    if resp.status_code != 200:
+        print(f"Unexpected response {resp.status_code} from {url.split('?')[0]}", file=sys.stderr)
+        sys.exit(1)
+
     tools = []
     for line in resp.text.splitlines():
         if line.startswith("data: "):
-            result = _json.loads(line[6:]).get("result", {})
-            tools = result.get("tools", [])
+            tools = _json.loads(line[6:]).get("result", {}).get("tools", [])
             break
 
     if output_json:
-        import json as _json2
-        print(_json2.dumps({
-            "valid": True,
-            "urls": build_urls(cfg),
+        print(_json.dumps({
+            "urls": urls,
             "tools": [{"name": t["name"], "description": t.get("description", "")} for t in tools],
         }), flush=True)
     else:
@@ -326,7 +358,6 @@ async def _run_check(cfg: dict, output_json: bool = False) -> None:
             print(f"  {t['name']}  {src}", flush=True)
         if not cfg.get("servers"):
             print("No backend servers configured yet.", file=sys.stderr)
-        print("Config looks good.", file=sys.stderr)
 
 
 # ---------- Helpers ----------
@@ -353,8 +384,12 @@ _LOG_ERR = Path.home() / ".mcptunnel" / "daemon.err.log"
 
 
 def _make_plist(bin_path: str, config_path: Path) -> str:
+    import os
     args = [bin_path, "--config", str(config_path.resolve()), "run"]
     args_xml = "\n".join(f"        <string>{a}</string>" for a in args)
+    # Capture PATH at install time so launchd can find uv, node, etc.
+    # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin — missing ~/.local/bin, homebrew, etc.
+    path = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -365,6 +400,11 @@ def _make_plist(bin_path: str, config_path: Path) -> str:
     <array>
 {args_xml}
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{path}</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -516,6 +556,16 @@ def _svc_pid() -> int | None:
             except ValueError:
                 return None
     return None
+
+
+def _svc_reload() -> None:
+    import os, signal as _signal
+    pid = _svc_pid()
+    if pid is None:
+        print("Service is not running.", file=sys.stderr)
+        sys.exit(1)
+    os.kill(pid, _signal.SIGHUP)
+    print(f"Sent SIGHUP to pid {pid} — config reloading.", file=sys.stderr)
 
 
 def _svc_start() -> None:
