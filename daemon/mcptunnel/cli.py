@@ -531,6 +531,11 @@ def _svc_install(config_path: Path) -> None:
     print(f"  plist:  {_PLIST_PATH}", file=sys.stderr)
     print(f"  stdout: {_LOG_OUT}", file=sys.stderr)
     print(f"  stderr: {_LOG_ERR}", file=sys.stderr)
+    print(file=sys.stderr)
+    print("Caveats:", file=sys.stderr)
+    print("  PATH was captured from your current shell at install time.", file=sys.stderr)
+    print(f"  If you install new tools (uv, node, etc.) in new locations,", file=sys.stderr)
+    print(f"  re-run: mcptunnel service install", file=sys.stderr)
 
 
 def _svc_uninstall() -> None:
