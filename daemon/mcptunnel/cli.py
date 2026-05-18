@@ -253,65 +253,133 @@ def main() -> None:
 
 async def _run(cfg: dict, cfg_path: Path, run_serve: bool, run_tunnel: bool) -> None:
     """
-    Run serve and/or tunnel concurrently, reloading config on SIGHUP.
+    Run serve and/or tunnel concurrently. On SIGHUP, hot-reloads the MCP app
+    without dropping the HTTP server port or WebSocket tunnel connection.
 
-    On SIGHUP: stops running tasks, re-reads config from disk, restarts.
-    Uvicorn is stopped via server.should_exit; the tunnel task is cancelled
-    (CancelledError is a BaseException and bypasses the except-Exception in
-    daemon.run(), so cancellation propagates cleanly through the WS loop).
+    Hot-reload sequence:
+      1. Build new app with updated config (backends start while old app keeps serving)
+      2. Start new app's lifespan (session manager initialised)
+      3. Atomically swap the _AppHolder (new requests use new app immediately)
+      4. Stop old app's lifespan (in-flight requests drain naturally)
+
+    The serve port and tunnel WebSocket stay alive throughout; clients see no interruption.
     """
     import signal as _signal
+    import logging as _logging
+    _log = _logging.getLogger(__name__)
 
     loop = asyncio.get_event_loop()
     reload_event = asyncio.Event()
     if hasattr(_signal, 'SIGHUP'):
         loop.add_signal_handler(_signal.SIGHUP, reload_event.set)
 
-    current_cfg = cfg
-    while True:
-        reload_event.clear()
-        start_time = time.time()
-        tasks: list[asyncio.Task] = []
-        uvicorn_servers = []
+    start_time = time.time()
 
-        if run_serve:
-            s = current_cfg["serve"]
-            server, serve_coro = await _prepare_serve(current_cfg, s.get("host", "127.0.0.1"), s.get("port", 3222), start_time)
-            uvicorn_servers.append(server)
-            tasks.append(asyncio.create_task(serve_coro))
-        if run_tunnel:
-            tasks.append(asyncio.create_task(daemon_mod.run(current_cfg)))
+    # Build initial apps, start their lifespans, and wrap in hot-swap holders.
+    serve_holder: daemon_mod._AppHolder | None = None
+    serve_lt: asyncio.Task | None = None
+    serve_stop: asyncio.Event | None = None
+    uvicorn_server = None
 
-        wait_reload = asyncio.create_task(reload_event.wait())
-        done, pending = await asyncio.wait([*tasks, wait_reload], return_when=asyncio.FIRST_COMPLETED)
+    tunnel_holder: daemon_mod._AppHolder | None = None
+    tunnel_lt: asyncio.Task | None = None
+    tunnel_stop: asyncio.Event | None = None
 
-        is_reload = reload_event.is_set()
-        wait_reload.cancel()
-        for srv in uvicorn_servers:
-            srv.should_exit = True
-        for t in pending:
-            t.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+    if run_serve:
+        s = cfg["serve"]
+        serve_app = await daemon_mod.build_app(cfg, start_time, add_key_auth=True)
+        serve_lt, serve_stop = await daemon_mod._start_lifespan(serve_app)
+        serve_holder = daemon_mod._AppHolder(serve_app)
+        uvicorn_server, serve_coro = await _prepare_serve(
+            cfg, s.get("host", "127.0.0.1"), s.get("port", 3222), start_time,
+            app_holder=serve_holder,
+        )
 
-        if not is_reload:
-            break
+    if run_tunnel:
+        _log.info("Building MCP app (%d configured server(s))…", len(cfg.get("servers", [])))
+        tunnel_app = await daemon_mod.build_app(cfg, start_time)
+        tunnel_lt, tunnel_stop = await daemon_mod._start_lifespan(tunnel_app)
+        tunnel_holder = daemon_mod._AppHolder(tunnel_app)
 
-        import logging as _logging
-        _logging.getLogger(__name__).info("SIGHUP received — reloading config from %s", cfg_path)
-        try:
-            current_cfg = cfg_mod.load(cfg_path)
-            _logging.getLogger(__name__).info("Config reloaded (%d server(s)).", len(current_cfg.get("servers", [])))
-        except Exception as exc:
-            _logging.getLogger(__name__).warning("Config reload failed: %s — keeping current config", exc)
+    # Start long-lived tasks (not recreated on reload).
+    tasks: list[asyncio.Task] = []
+    if run_serve:
+        tasks.append(asyncio.create_task(serve_coro))
+    if run_tunnel:
+        tasks.append(asyncio.create_task(daemon_mod.run(cfg, app_holder=tunnel_holder)))
+
+    try:
+        while True:
+            reload_event.clear()
+            wait_reload = asyncio.create_task(reload_event.wait())
+            await asyncio.wait([*tasks, wait_reload], return_when=asyncio.FIRST_COMPLETED)
+            wait_reload.cancel()
+
+            if not reload_event.is_set():
+                break  # A task completed unexpectedly — exit
+
+            _log.info("SIGHUP received — hot-reloading config from %s", cfg_path)
+            try:
+                new_cfg = cfg_mod.load(cfg_path)
+            except Exception as exc:
+                _log.warning("Config reload failed: %s — keeping current config", exc)
+                continue
+
+            new_start = time.time()
+            try:
+                if run_serve:
+                    new_app = await daemon_mod.build_app(new_cfg, new_start, add_key_auth=True)
+                    new_lt, new_stop = await daemon_mod._start_lifespan(new_app)
+                    serve_holder.swap(new_app)
+                    serve_stop.set()
+                    await serve_lt
+                    serve_lt, serve_stop = new_lt, new_stop
+
+                if run_tunnel:
+                    new_app = await daemon_mod.build_app(new_cfg, new_start)
+                    new_lt, new_stop = await daemon_mod._start_lifespan(new_app)
+                    tunnel_holder.swap(new_app)
+                    tunnel_stop.set()
+                    await tunnel_lt
+                    tunnel_lt, tunnel_stop = new_lt, new_stop
+
+                _log.info("Hot-reload complete — %d server(s) now available.", len(new_cfg.get("servers", [])))
+            except Exception as exc:
+                _log.error("Hot-reload failed: %s", exc)
+
+    finally:
+        if uvicorn_server:
+            uvicorn_server.should_exit = True
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if serve_stop:
+            serve_stop.set()
+            if serve_lt:
+                await serve_lt
+        if tunnel_stop:
+            tunnel_stop.set()
+            if tunnel_lt:
+                await tunnel_lt
 
 
-async def _prepare_serve(cfg: dict, host: str, port: int, start_time: float) -> tuple:
-    """Build the ASGI app and uvicorn server. Returns (server, coroutine) without starting."""
+async def _prepare_serve(cfg: dict, host: str, port: int, start_time: float,
+                         app_holder: daemon_mod._AppHolder | None = None) -> tuple:
+    """
+    Build uvicorn server. Returns (server, coroutine) without starting.
+
+    app_holder: if provided, uvicorn uses it with lifespan="off" — the caller manages
+    the inner app and its lifespan for hot-reload support. If None, uvicorn manages
+    lifespan itself (standalone mode, no hot-reload).
+    """
     import uvicorn
-    # add_key_auth=True so requests need ?key=... — important for network/tailscale exposure
-    # Lifespan is managed by uvicorn; do NOT call lifespan_context manually here.
-    app = await daemon_mod.build_app(cfg, start_time, add_key_auth=True)
-    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    if app_holder is not None:
+        # Lifespan managed externally via _start_lifespan; uvicorn just handles HTTP.
+        config = uvicorn.Config(app_holder, host=host, port=port, log_level="warning", lifespan="off")
+    else:
+        app = await daemon_mod.build_app(cfg, start_time, add_key_auth=True)
+        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     return server, server.serve()
 

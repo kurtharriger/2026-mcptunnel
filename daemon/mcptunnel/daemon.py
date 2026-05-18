@@ -48,15 +48,70 @@ _RECONNECT_DELAY_S = 5
 _VERSION = "0.1.0"
 
 
+# ---------- Hot-swap app holder ----------
+
+class _AppHolder:
+    """
+    Mutable ASGI app wrapper for hot-swapping the inner app without restarting
+    uvicorn or the tunnel WebSocket.
+
+    Pass to uvicorn with lifespan="off" and manage the inner app's lifespan
+    via _start_lifespan(). Call swap() once the new app's lifespan is running.
+    In-flight requests are unaffected — they already have a reference to the
+    specific inner app coroutine that was running when the request started.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await self._app(scope, receive, send)
+
+    def swap(self, new_app: Any) -> Any:
+        """Atomically replace inner app. Returns old app."""
+        old, self._app = self._app, new_app
+        return old
+
+
+async def _start_lifespan(app: Any) -> tuple[asyncio.Task, asyncio.Event]:
+    """
+    Start app lifespan in a background task. Returns (task, stop_event).
+    The app is ready to serve requests when this coroutine returns.
+    Set stop_event to trigger graceful shutdown; await task to wait for it.
+    """
+    ready: asyncio.Event = asyncio.Event()
+    stop: asyncio.Event = asyncio.Event()
+    error: list[BaseException] = []
+
+    async def _run() -> None:
+        try:
+            async with app.router.lifespan_context(app):
+                ready.set()
+                await stop.wait()
+        except BaseException as exc:
+            error.append(exc)
+            ready.set()
+
+    task = asyncio.create_task(_run())
+    await ready.wait()
+    if error:
+        task.cancel()
+        raise error[0]
+    return task, stop
+
+
 # ---------- Tunnel relay ----------
 
-async def run(cfg: dict[str, Any]) -> None:
+async def run(cfg: dict[str, Any], app_holder: _AppHolder | None = None) -> None:
     """
     Connect to the tunnel relay and forward MCP requests indefinitely.
     Reconnects automatically on disconnect.
 
     Reads cfg["tunnel"] for relay_url.
     Reads cfg["auth_key"] as the MCP access key (sent in URL, not the hello message).
+
+    app_holder: if provided, the caller manages the app and its lifespan (used for hot-reload
+    by _run() in cli.py). If None, this function builds its own app and manages its lifespan.
     """
     tunnel = cfg["tunnel"]
     relay_url = tunnel["relay_url"]
@@ -67,11 +122,6 @@ async def run(cfg: dict[str, Any]) -> None:
     registration_id = derive_registration_id(registration_key)
     key_id = derive_key_id(auth_key)
 
-    logger.info("Building MCP app (%d configured server(s))…", len(servers))
-    start_time = time.time()
-    # No key auth — requests arrive pre-authenticated by the Cloudflare DO
-    app = await _build_app(cfg, start_time)
-
     ws_url = f"{relay_url}/{registration_id}/{key_id}/connect"
     http_base = relay_url.replace("wss://", "https://").replace("ws://", "http://")
     mcp_url = f"{http_base}/{registration_id}/{key_id}/mcp?key={auth_key}"
@@ -80,6 +130,14 @@ async def run(cfg: dict[str, Any]) -> None:
     print(f"Tunnel MCP URL:", file=sys.stderr)
     print(mcp_url, flush=True)
     print(file=sys.stderr)
+
+    start_time = time.time()
+    own_lifecycle = app_holder is None
+    if own_lifecycle:
+        logger.info("Building MCP app (%d configured server(s))…", len(servers))
+        app = await _build_app(cfg, start_time)
+        lifespan_task, stop_event = await _start_lifespan(app)
+        app_holder = _AppHolder(app)
 
     # Local-only health data — no relay call, used to respond to health_request from relay.
     async def local_health() -> dict[str, Any]:
@@ -102,7 +160,7 @@ async def run(cfg: dict[str, Any]) -> None:
     # registration_key sent as Bearer token — never appears in the URL
     connect_headers = {"Authorization": f"Bearer {registration_key}"}
 
-    async with app.router.lifespan_context(app):
+    try:
         while True:
             logger.info("Connecting to relay %s …", ws_url)
             try:
@@ -115,10 +173,14 @@ async def run(cfg: dict[str, Any]) -> None:
                     await ws.send(hello)
                     logger.info("Connected. Waiting for requests.")
                     async for raw in ws:
-                        asyncio.create_task(_handle(ws, app, raw, local_health))
+                        asyncio.create_task(_handle(ws, app_holder, raw, local_health))
             except Exception as exc:
                 logger.warning("Relay disconnected (%s). Retrying in %ds…", exc, _RECONNECT_DELAY_S)
                 await asyncio.sleep(_RECONNECT_DELAY_S)
+    finally:
+        if own_lifecycle:
+            stop_event.set()
+            await lifespan_task
 
 
 async def _handle(ws: Any, app: Any, raw: str | bytes, local_health: Any = None) -> None:
