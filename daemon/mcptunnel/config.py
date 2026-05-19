@@ -87,9 +87,13 @@ def load(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         )
 
     for s in cfg.get("servers", []):
-        for k in ("name", "command"):
-            if k not in s:
-                raise ValueError(f"Server entry missing '{k}': {s}")
+        if "name" not in s:
+            raise ValueError(f"Server entry missing 'name': {s}")
+        stype = s.get("type", "stdio")
+        if stype == "stdio" and "command" not in s:
+            raise ValueError(f"stdio server entry missing 'command': {s}")
+        if stype in ("sse", "streamable_http") and "url" not in s:
+            raise ValueError(f"{stype} server entry missing 'url': {s}")
 
     return cfg
 
