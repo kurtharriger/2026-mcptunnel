@@ -413,7 +413,7 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
         elif stype == "streamable_http":
             transport = StreamableHttpTransport(s["url"])
         else:
-            transport = StdioTransport(command=s["command"], args=s.get("args", []))
+            transport = StdioTransport(command=s["command"], args=s.get("args", []), cwd=s.get("cwd"))
         proxy = create_proxy(Client(transport), name=s["name"])
         mcp.mount(proxy, namespace=s["name"])
 
