@@ -37,6 +37,7 @@ from fastmcp.client import Client
 from fastmcp.client.transports.stdio import StdioTransport
 from fastmcp.client.transports.sse import SSETransport
 from fastmcp.client.transports.http import StreamableHttpTransport
+from fastmcp.server import create_proxy
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -413,8 +414,8 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
             transport = StreamableHttpTransport(s["url"])
         else:
             transport = StdioTransport(command=s["command"], args=s.get("args", []))
-        proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
-        await mcp.import_server(proxy, prefix=s["name"])
+        proxy = create_proxy(Client(transport), name=s["name"])
+        mcp.mount(proxy, namespace=s["name"])
 
     app = mcp.http_app(stateless_http=True)
 

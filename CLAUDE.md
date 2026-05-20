@@ -182,23 +182,24 @@ The solution is a **blue-green swap** pattern:
 ### fastmcp responses are SSE even in stateless mode
 `stateless_http=True` does not mean JSON responses. The server still returns `Content-Type: text/event-stream` with `event: message\r\ndata: {...}\r\n\r\n` format. The relay must pass both the body text and the `content-type: text/event-stream` header through unchanged. MCP clients (claude.ai) know how to parse SSE; the relay does not need to.
 
-### import_server is async and supports prefix namespacing
-```python
-await aggregator.import_server(proxy, prefix="crm")
-# "get_person" tool becomes "crm_get_person"
-```
-With a single server, pass `prefix=None` to keep tool names unchanged.
-
-### Correct fastmcp proxy API (v3.2.4)
+### Correct fastmcp proxy API (v3.3.1+)
 ```python
 from fastmcp import FastMCP
 from fastmcp.client import Client
 from fastmcp.client.transports.stdio import StdioTransport
+from fastmcp.server import create_proxy
 
 transport = StdioTransport(command="uv", args=["run", "crm"])
-proxy = FastMCP.as_proxy(Client(transport), name="crm")
+proxy = create_proxy(Client(transport), name="crm")
+mcp.mount(proxy, namespace="crm")
+# "get_person" tool becomes "crm_get_person"
 ```
-Not `create_proxy()` (that's an older pattern that still works but takes a transport directly).
+`FastMCP.as_proxy()` + `import_server()` are deprecated in 3.3.1. Use `create_proxy()` + `mount()` instead.
+
+### Do NOT use import_server — it hangs on servers without resources capability
+`import_server` eagerly calls `list_resources()` on every mounted server. MCP servers that don't advertise a `resources` capability in their `initialize` response (e.g., servers built with the base `mcp` package) will silently ignore the `resources/list` request, causing `import_server` to hang forever.
+
+`mount()` is lazy — it does not call `list_resources` at mount time. Resources (and tools) are fetched from the underlying server on demand when a client requests them. This is the correct approach for proxying arbitrary MCP servers.
 
 ### Cloudflare DO WebSocket hibernation with pending promises
 DOs support WebSocket hibernation via `state.acceptWebSocket(ws, ['tag'])` and `state.getWebSockets('tag')`. Pending HTTP→WS request promises (stored as in-memory `Map`) are lost on hibernation. This is acceptable: callers get a 504, retry. Do not attempt to persist pending state in DO storage — the request/response cycle is too short-lived.
