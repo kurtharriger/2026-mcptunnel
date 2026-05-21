@@ -6,6 +6,7 @@ Commands:
   mcptunnel run         — run whatever is enabled in config (default command)
   mcptunnel run --serve — local HTTP MCP server only (no relay)
   mcptunnel run --tunnel — tunnel relay only (no local server)
+  mcptunnel config set KEY VALUE — set a config field (auth_key, serve.port, tunnel.relay_url, …)
   mcptunnel check       — validate config, list available tools, exit
   mcptunnel url         — print configured MCP URLs
   mcptunnel service install|uninstall|start|stop|reload|status|logs  — macOS launchd management
@@ -79,6 +80,13 @@ def main() -> None:
 
     url_cmd = sub.add_parser("url", help="Print configured MCP URLs")
     url_cmd.add_argument("--json", dest="output_json", action="store_true", help="Output as JSON")
+
+    config_cmd = sub.add_parser("config", help="View or modify config values")
+    config_sub = config_cmd.add_subparsers(dest="config_command")
+    set_cmd = config_sub.add_parser("set", help="Set a config value",
+                                    description="Settable keys: " + ", ".join(sorted(_SETTABLE_FIELDS)))
+    set_cmd.add_argument("key", help="Config key (e.g. auth_key, serve.port, tunnel.relay_url)")
+    set_cmd.add_argument("value", help="New value")
 
     svc_cmd = sub.add_parser("service", help="Manage mcptunnel as a macOS launchd service")
     svc_sub = svc_cmd.add_subparsers(dest="service_command")
@@ -225,6 +233,31 @@ def main() -> None:
         else:
             cfg_mod.print_urls(cfg)
 
+    # --- config: view/modify config values ---
+    elif command == "config":
+        if not args.config_command:
+            print("Usage: mcptunnel config {set}", file=sys.stderr)
+            sys.exit(1)
+        if args.config_command == "set":
+            cfg = _load_or_exit(args.config)
+            if args.key not in _SETTABLE_FIELDS:
+                print(f"Unknown config key: {args.key!r}", file=sys.stderr)
+                print(f"Settable keys: {', '.join(sorted(_SETTABLE_FIELDS))}", file=sys.stderr)
+                sys.exit(1)
+            cast = _SETTABLE_FIELDS[args.key]
+            try:
+                typed_value: Any = cast(args.value)
+            except (ValueError, TypeError) as e:
+                print(f"Invalid value for {args.key!r}: {e}", file=sys.stderr)
+                sys.exit(1)
+            if "." in args.key:
+                section, field = args.key.split(".", 1)
+                cfg.setdefault(section, {})[field] = typed_value
+            else:
+                cfg[args.key] = typed_value
+            cfg_mod.save(cfg, args.config)
+            print(f"Set {args.key} = {typed_value!r}", file=sys.stderr)
+
     # --- service: macOS launchd management ---
     elif command == "service":
         if not args.service_command:
@@ -248,6 +281,19 @@ def main() -> None:
         elif sc == "logs":
             _svc_logs(follow=args.follow)
 
+
+# ---------- Config set ----------
+
+# Allowed fields for `mcptunnel config set`. Value is the type to coerce to.
+# Dot-notation keys create the parent section if it doesn't exist.
+_SETTABLE_FIELDS: dict[str, type] = {
+    "auth_key": str,
+    "registration_key": str,
+    "serve.host": str,
+    "serve.port": int,
+    "tunnel.relay_url": str,
+    "tunnel.tunnel_auth_key": str,
+}
 
 # ---------- Async runners ----------
 

@@ -147,6 +147,7 @@ Pending requests live in-memory in the DO. If the DO hibernates mid-request, pro
 | `mcptunnel server remove NAME` | Remove a server by name. |
 | `mcptunnel check [--json]` | Validate config, list available tools, exit. |
 | `mcptunnel url [--json]` | Print configured MCP URLs. |
+| `mcptunnel config set KEY VALUE` | Set a config field. Keys: `auth_key`, `registration_key`, `serve.host`, `serve.port`, `tunnel.relay_url`, `tunnel.tunnel_auth_key`. Creates parent section if needed. |
 | `mcptunnel service install` | Write launchd plist and load as a user agent (macOS). |
 | `mcptunnel service uninstall` | Unload the service and delete the plist. |
 | `mcptunnel service start\|stop` | Start or stop the loaded service. |
@@ -261,4 +262,4 @@ kill %1
 ## Known gaps
 
 - `mcptunnel service *` — macOS launchd implemented. systemd (Linux) not yet implemented; use `systemctl` manually with `mcptunnel run` as the foreground command.
-- No `config set` command — editing serve host/port or relay URL requires editing `~/.mcptunnel/config.json` directly.
+- No `config get` command — reading individual values requires reading `~/.mcptunnel/config.json` directly (or `mcptunnel url` for MCP URLs).
