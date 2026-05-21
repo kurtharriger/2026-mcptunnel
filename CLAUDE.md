@@ -202,12 +202,16 @@ mcp.mount(proxy, namespace="crm")
 
 `log_file=Path("/dev/null")` suppresses stdio subprocess startup noise (stderr). The subprocess's stderr defaults to `sys.stderr`, which causes startup messages from the subprocess to leak into daemon output.
 
-### tools/list is always live — no stale-cache fallback
-`ProxyProvider._list_tools()` always opens a fresh connection to the backend; it never reads from the cache for listing (the cache exists only for tool-execution lookups via `call_tool`). This means the tool list accurately reflects which backends are reachable at the time of the request.
+### tools/list is fetched live on every request
+`ProxyProvider._list_tools()` always opens a fresh connection to the backend; it never reads from the cache for listing (the cache exists only for tool-execution lookups via `call_tool`). The tool list returned to a client reflects which backends are reachable **at the moment of that request**.
 
-MCP has no namespace-based tool listing and no sub-server delegation. Claude caches its tool list in its context window; the user must explicitly refresh to trigger a new `tools/list` call. When they do, only currently-online backends appear — which is the correct dynamic behavior.
+**Why live fetching is preferred over caching at startup:** HTTP/SSE backends (e.g. slapstreams) may not be running when the daemon starts and can come online later. Caching at startup would permanently hide them. With live fetching, they appear as soon as they're up and the client refreshes.
 
-`_NamedProxyProvider` is a thin subclass of `ProxyProvider` that catches connection errors and logs a warning with the human-readable server name, then returns `[]`. Without it, `FastMCP._collect_list_results` still logs a warning, but the provider identity in the message is less readable.
+**Operator implication:** Backends that are offline or slow will disappear from the tool list. Each `tools/list` call must wait for every backend to respond before returning, so an unresponsive backend blocks the whole response. Keep backends responsive or accept that their tools will be absent. There is no per-backend timeout yet.
+
+**Claude-specific note:** Claude caches the tool list in its context window and does not re-fetch automatically. The user must explicitly ask Claude to refresh its tools to pick up a backend that has come online. MCP has no namespace-based tool listing and no sub-server delegation — Claude cannot query backends directly.
+
+`_NamedProxyProvider` is a thin subclass of `ProxyProvider` that catches connection errors, logs a warning with the server name, and returns `[]`. Without it, `FastMCP._collect_list_results` still logs a warning but the message identifies the provider object, not the configured server name.
 
 `import_server` is deprecated and hangs forever on servers that don't advertise `resources` capability. Do not use it.
 
