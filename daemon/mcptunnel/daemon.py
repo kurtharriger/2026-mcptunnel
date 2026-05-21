@@ -203,6 +203,9 @@ async def run(cfg: dict[str, Any], app_holder: _AppHolder | None = None) -> None
 
     # registration_key sent as Bearer token — never appears in the URL
     connect_headers = {"Authorization": f"Bearer {registration_key}"}
+    tunnel_auth_key = cfg["tunnel"].get("tunnel_auth_key")
+    if tunnel_auth_key:
+        connect_headers["X-Tunnel-Auth-Key"] = tunnel_auth_key
 
     try:
         while True:

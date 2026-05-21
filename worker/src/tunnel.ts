@@ -40,7 +40,7 @@ export class TunnelSession implements DurableObject {
   private totalRequests = 0;
   private lastRequestAt: number | null = null;
 
-  constructor(private state: DurableObjectState, _env: unknown) {}
+  constructor(private state: DurableObjectState, private env: { TUNNEL_AUTH_KEY?: string }) {}
 
   // ---------- Routing ----------
 
@@ -71,6 +71,9 @@ export class TunnelSession implements DurableObject {
     const rt = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
     const rtError = await this.checkRegistrationToken(rt, registrationId);
     if (rtError) return rtError;
+
+    const tunnelKeyError = this.checkTunnelAuthKey(request);
+    if (tunnelKeyError) return tunnelKeyError;
 
     // Disconnect any existing daemon — new connection takes over
     for (const ws of this.state.getWebSockets('daemon')) {
@@ -230,6 +233,21 @@ export class TunnelSession implements DurableObject {
     if (!rt) return new Response('Missing registration token (Authorization: Bearer <RT>)', { status: 401 });
     if ((await sha256hex(rt)).slice(0, 16) !== registrationId) {
       return new Response('Invalid registration token', { status: 403 });
+    }
+    return null;
+  }
+
+  /**
+   * Validate tunnel auth key from X-Tunnel-Auth-Key header.
+   * Only enforced when TUNNEL_AUTH_KEY env var is set on the Worker.
+   * Allows the operator to restrict which daemons may register tunnels.
+   */
+  private checkTunnelAuthKey(request: Request): Response | null {
+    const required = this.env.TUNNEL_AUTH_KEY;
+    if (!required) return null;
+    const provided = request.headers.get('X-Tunnel-Auth-Key') ?? '';
+    if (provided !== required) {
+      return new Response('Invalid or missing tunnel auth key', { status: 403 });
     }
     return null;
   }

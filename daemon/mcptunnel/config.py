@@ -13,7 +13,8 @@ Structure:
         "port": 3222
       },
       "tunnel": {                       # optional — connect to a relay service
-        "relay_url": "wss://tunnel.kurtharriger.com"
+        "relay_url": "wss://tunnel.kurtharriger.com",
+        "tunnel_auth_key": "<operator-secret>"  # optional — required if Worker has TUNNEL_AUTH_KEY set
       }
     }
 
@@ -129,7 +130,10 @@ def init(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     choice = input("Choice [1]: ").strip() or "1"
     if choice == "2":
         relay_input = input("  Relay URL [wss://tunnel.kurtharriger.com]: ").strip()
+        tunnel_auth_key = input("  Tunnel auth key (leave blank if not required): ").strip()
         cfg["tunnel"] = {"relay_url": relay_input or "wss://tunnel.kurtharriger.com"}
+        if tunnel_auth_key:
+            cfg["tunnel"]["tunnel_auth_key"] = tunnel_auth_key
     else:
         cfg["serve"] = {"host": "127.0.0.1", "port": 3222}
 

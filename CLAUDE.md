@@ -49,8 +49,9 @@ The relay pattern means **no open ports, no DNS setup, works through NAT/firewal
 
 | Field | Where it goes | Purpose |
 |---|---|---|
-| `auth_key` | In the MCP URL (`?key=K`) | MCP call auth; shared with clients |
-| `registration_key` | Top-level, local config only; WebSocket upgrade `Authorization: Bearer` header | Daemon ownership auth; never in a URL |
+| `auth_key` | In the MCP URL (`?key=K`) | MCP call auth; shared with clients; client-generated |
+| `registration_key` | Top-level, local config only; WebSocket upgrade `Authorization: Bearer` header | Daemon ownership auth; never in a URL; client-generated |
+| `tunnel.tunnel_auth_key` | WebSocket upgrade `X-Tunnel-Auth-Key` header | Operator-issued key to gate tunnel registration; optional |
 
 **Derived path segments (both public, neither reveals its secret):**
 
@@ -74,16 +75,17 @@ https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 
 ## Auth model
 
-### Two-layer, stateless auth
+### Three-layer auth
 
-- **`auth_key`** — validates MCP HTTP requests. In URL as `?key=K`. Shared with clients.
-- **`registration_key`** — validates daemon WebSocket connects. Sent as `Authorization: Bearer <RT>` on the WebSocket upgrade — never in a URL.
+- **`auth_key`** — validates MCP HTTP requests. In URL as `?key=K`. Shared with clients. Client-generated.
+- **`registration_key`** — validates daemon WebSocket connects. Sent as `Authorization: Bearer <RT>` on the WebSocket upgrade — never in a URL. Client-generated.
+- **`tunnel_auth_key`** (optional) — operator-controlled shared secret. Set via `wrangler secret put TUNNEL_AUTH_KEY` on the Worker; stored in `tunnel.tunnel_auth_key` in client config. Sent as `X-Tunnel-Auth-Key` header on WebSocket upgrade. Allows a shared-relay operator to restrict who may register tunnels, similar to a Tailscale auth key.
 
 Worker validation is **fully stateless** — no credentials stored in the DO:
 - MCP/health: `sha256(?key=K)[:16] == key_id` from path
-- Daemon connect: `sha256(Bearer token)[:16] == registration_id` from path
+- Daemon connect: `sha256(Bearer token)[:16] == registration_id` from path; `X-Tunnel-Auth-Key == TUNNEL_AUTH_KEY` (if env var set)
 
-If the full MCP URL leaks (logs, browser history, screenshot): attacker can call your MCP tools, but **cannot impersonate your daemon** — they have `auth_key` and `key_id`, but not `registration_key`.
+If the full MCP URL leaks (logs, browser history, screenshot): attacker can call your MCP tools, but **cannot impersonate your daemon** — they have `auth_key` and `key_id`, but not `registration_key` or `tunnel_auth_key`.
 
 ### auth_key in URL (not Bearer)
 

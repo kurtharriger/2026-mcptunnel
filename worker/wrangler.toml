@@ -14,6 +14,11 @@ bindings = [
   { name = "SESSIONS", class_name = "TunnelSession" }
 ]
 
+# Optional: restrict which daemons may register tunnels.
+# Set via: wrangler secret put TUNNEL_AUTH_KEY
+# Clients must include this key in their config (under tunnel.tunnel_auth_key).
+# If not set, any daemon with a valid registration_key may connect.
+
 # DO storage migration — must be present before first deploy
 [[migrations]]
 tag = "v1"

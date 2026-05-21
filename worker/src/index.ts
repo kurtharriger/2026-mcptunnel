@@ -16,6 +16,7 @@ export { TunnelSession };
 
 export interface Env {
   SESSIONS: DurableObjectNamespace;
+  TUNNEL_AUTH_KEY?: string;
 }
 
 export default {
