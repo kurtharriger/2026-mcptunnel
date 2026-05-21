@@ -221,6 +221,17 @@ async def run(cfg: dict[str, Any], app_holder: _AppHolder | None = None) -> None
                     logger.info("Connected. Waiting for requests.")
                     async for raw in ws:
                         asyncio.create_task(_handle(ws, app_holder, raw, local_health))
+            except websockets.InvalidStatus as exc:
+                code = exc.response.status_code
+                if code in (401, 403):
+                    logger.error(
+                        "Tunnel connection rejected (HTTP %d) — auth key required or invalid.\n"
+                        "  Set it with: mcptunnel config set tunnel.tunnel_auth_key <key>",
+                        code,
+                    )
+                    return  # permanent failure; retrying won't help
+                logger.warning("Relay rejected connection (HTTP %d). Retrying in %ds…", code, _RECONNECT_DELAY_S)
+                await asyncio.sleep(_RECONNECT_DELAY_S)
             except Exception as exc:
                 logger.warning("Relay disconnected (%s). Retrying in %ds…", exc, _RECONNECT_DELAY_S)
                 await asyncio.sleep(_RECONNECT_DELAY_S)
