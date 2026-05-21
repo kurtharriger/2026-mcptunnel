@@ -28,6 +28,7 @@ import json
 import logging
 import socket
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -37,6 +38,7 @@ from fastmcp.client import Client
 from fastmcp.client.transports.stdio import StdioTransport
 from fastmcp.client.transports.sse import SSETransport
 from fastmcp.client.transports.http import StreamableHttpTransport
+from fastmcp.server import create_proxy
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -426,9 +428,14 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
         elif stype == "streamable_http":
             transport = StreamableHttpTransport(s["url"])
         else:
-            transport = StdioTransport(command=s["command"], args=s.get("args", []), cwd=s.get("cwd"))
-        proxy = FastMCP.as_proxy(Client(transport), name=s["name"])
-        await mcp.import_server(proxy, prefix=s["name"])
+            transport = StdioTransport(
+                command=s["command"],
+                args=s.get("args", []),
+                cwd=s.get("cwd"),
+                log_file=Path("/dev/null"),  # suppress subprocess startup noise
+            )
+        proxy = create_proxy(Client(transport), name=s["name"])
+        mcp.mount(proxy, namespace=s["name"])
 
     app = mcp.http_app(stateless_http=True)
 

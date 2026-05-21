@@ -192,17 +192,20 @@ from fastmcp.client import Client
 from fastmcp.client.transports.stdio import StdioTransport
 from fastmcp.server import create_proxy
 
-transport = StdioTransport(command="uv", args=["run", "crm"])
+transport = StdioTransport(command="uv", args=["run", "crm"], log_file=Path("/dev/null"))
 proxy = create_proxy(Client(transport), name="crm")
 mcp.mount(proxy, namespace="crm")
 # "get_person" tool becomes "crm_get_person"
 ```
 `FastMCP.as_proxy()` + `import_server()` are deprecated in 3.3.1. Use `create_proxy()` + `mount()` instead.
+`mcp.mount(proxy, prefix=...)` is also deprecated — use `namespace=` instead.
 
-### Do NOT use import_server — it hangs on servers without resources capability
-`import_server` eagerly calls `list_resources()` on every mounted server. MCP servers that don't advertise a `resources` capability in their `initialize` response (e.g., servers built with the base `mcp` package) will silently ignore the `resources/list` request, causing `import_server` to hang forever.
+`log_file=Path("/dev/null")` suppresses stdio subprocess startup noise (stderr). The subprocess's stderr defaults to `sys.stderr`, which causes startup messages from the subprocess to leak into daemon output.
 
-`mount()` is lazy — it does not call `list_resources` at mount time. Resources (and tools) are fetched from the underlying server on demand when a client requests them. This is the correct approach for proxying arbitrary MCP servers.
+### mount() is lazy — SSE servers that are offline show no tools
+`mount()` fetches tools on demand when a client calls `tools/list`. If an SSE/HTTP backend is offline at that moment, its tools won't appear in the listing. This is correct behavior (you can't call tools on a down server), but differs from the old `import_server()` which pre-fetched tools at startup and kept them even if the server went down later.
+
+`import_server` is deprecated and hangs forever on servers that don't advertise `resources` capability (e.g. servers built with the base `mcp` package). Do not use it.
 
 ### Cloudflare DO WebSocket hibernation with pending promises
 DOs support WebSocket hibernation via `state.acceptWebSocket(ws, ['tag'])` and `state.getWebSockets('tag')`. Pending HTTP→WS request promises (stored as in-memory `Map`) are lost on hibernation. This is acceptable: callers get a 504, retry. Do not attempt to persist pending state in DO storage — the request/response cycle is too short-lived.
