@@ -447,6 +447,7 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
         """
         return await _health_data()
 
+    providers: list[_ResilientProxyProvider] = []
     for s in servers:
         stype = s.get("type", "stdio")
         if stype == "sse":
@@ -461,9 +462,19 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
                 log_file=Path("/dev/null"),  # suppress subprocess startup noise
             )
         client_factory = _create_client_factory(Client(transport))
+        provider = _ResilientProxyProvider(client_factory, s["name"])
+        providers.append(provider)
         proxy = FastMCP(name=s["name"])
-        proxy.add_provider(_ResilientProxyProvider(client_factory, s["name"]))
+        proxy.add_provider(provider)
         mcp.mount(proxy, namespace=s["name"])
+
+    # Eagerly seed each provider's tool cache so tools are visible from the first
+    # client request. Without this, tools only appear after the first successful
+    # tools/list call, meaning they're invisible on the first check after startup.
+    # _ResilientProxyProvider._list_tools never raises — offline servers log a warning
+    # and leave the cache empty (stale fallback has nothing to serve until they come up).
+    for provider in providers:
+        await provider._list_tools()
 
     app = mcp.http_app(stateless_http=True)
 
