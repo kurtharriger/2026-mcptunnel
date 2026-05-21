@@ -202,10 +202,14 @@ mcp.mount(proxy, namespace="crm")
 
 `log_file=Path("/dev/null")` suppresses stdio subprocess startup noise (stderr). The subprocess's stderr defaults to `sys.stderr`, which causes startup messages from the subprocess to leak into daemon output.
 
-### mount() is lazy — SSE servers that are offline show no tools
-`mount()` fetches tools on demand when a client calls `tools/list`. If an SSE/HTTP backend is offline at that moment, its tools won't appear in the listing. This is correct behavior (you can't call tools on a down server), but differs from the old `import_server()` which pre-fetched tools at startup and kept them even if the server went down later.
+### Resilient tool listing for offline backends (_ResilientProxyProvider)
+`mount()` is lazy — each `tools/list` call fetches fresh from the backend. If the backend is offline, `ProxyProvider._list_tools()` raises an exception. FastMCP catches it in `_collect_list_results` and logs a warning, but returns no tools for that server — so tools disappear from Claude's view.
 
-`import_server` is deprecated and hangs forever on servers that don't advertise `resources` capability (e.g. servers built with the base `mcp` package). Do not use it.
+MCP has no namespace-based tool listing and no sub-server delegation, so the MCP client (Claude) cannot query the backend directly. The only fix is to keep tools listed at the proxy layer.
+
+`_ResilientProxyProvider` subclasses `ProxyProvider` to fall back to the stale `_tools_cache` on error. After the first successful `tools/list`, the tool list is cached (ProxyProvider stores it in `_tools_cache`). Subsequent failures return the cached list with a WARNING log. Tools remain visible even when the backend is offline; calling them will still fail until the backend is back up.
+
+`import_server` is deprecated and hangs forever on servers that don't advertise `resources` capability. Do not use it.
 
 ### Cloudflare DO WebSocket hibernation with pending promises
 DOs support WebSocket hibernation via `state.acceptWebSocket(ws, ['tag'])` and `state.getWebSockets('tag')`. Pending HTTP→WS request promises (stored as in-memory `Map`) are lost on hibernation. This is acceptable: callers get a 504, retry. Do not attempt to persist pending state in DO storage — the request/response cycle is too short-lived.

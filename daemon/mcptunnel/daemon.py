@@ -38,7 +38,7 @@ from fastmcp.client import Client
 from fastmcp.client.transports.stdio import StdioTransport
 from fastmcp.client.transports.sse import SSETransport
 from fastmcp.client.transports.http import StreamableHttpTransport
-from fastmcp.server import create_proxy
+from fastmcp.server.providers.proxy import ProxyProvider, _create_client_factory
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -293,6 +293,32 @@ async def _handle(ws: Any, app: Any, raw: str | bytes, local_health: Any = None)
             }))
 
 
+# ---------- Resilient proxy provider ----------
+
+class _ResilientProxyProvider(ProxyProvider):
+    """
+    ProxyProvider that serves the stale cached tool list when the backend is
+    unreachable, so tools stay visible in listings even if the server is temporarily
+    offline. Calls to those tools will still fail until the server is back up.
+    """
+
+    def __init__(self, client_factory: Any, server_name: str) -> None:
+        super().__init__(client_factory)
+        self._server_name = server_name
+
+    async def _list_tools(self) -> Any:
+        try:
+            return await super()._list_tools()
+        except Exception as exc:
+            if self._tools_cache is not None:
+                logger.warning(
+                    "Backend '%s' unreachable (%s) — serving %d cached tool(s)",
+                    self._server_name, exc, len(self._tools_cache.items),
+                )
+                return list(self._tools_cache.items)
+            return []
+
+
 # ---------- ASGI app builder ----------
 
 class _PathPrefixMiddleware:
@@ -434,7 +460,9 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
                 cwd=s.get("cwd"),
                 log_file=Path("/dev/null"),  # suppress subprocess startup noise
             )
-        proxy = create_proxy(Client(transport), name=s["name"])
+        client_factory = _create_client_factory(Client(transport))
+        proxy = FastMCP(name=s["name"])
+        proxy.add_provider(_ResilientProxyProvider(client_factory, s["name"]))
         mcp.mount(proxy, namespace=s["name"])
 
     app = mcp.http_app(stateless_http=True)
