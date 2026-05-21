@@ -293,13 +293,13 @@ async def _handle(ws: Any, app: Any, raw: str | bytes, local_health: Any = None)
             }))
 
 
-# ---------- Resilient proxy provider ----------
+# ---------- Proxy provider with named logging ----------
 
-class _ResilientProxyProvider(ProxyProvider):
+class _NamedProxyProvider(ProxyProvider):
     """
-    ProxyProvider that serves the stale cached tool list when the backend is
-    unreachable, so tools stay visible in listings even if the server is temporarily
-    offline. Calls to those tools will still fail until the server is back up.
+    ProxyProvider that logs unreachable backends by server name.
+    tool/list always fetches live — no stale-cache fallback — so the tool list
+    accurately reflects which servers are reachable at the time of the request.
     """
 
     def __init__(self, client_factory: Any, server_name: str) -> None:
@@ -310,13 +310,7 @@ class _ResilientProxyProvider(ProxyProvider):
         try:
             return await super()._list_tools()
         except Exception as exc:
-            if self._tools_cache is not None:
-                logger.warning(
-                    "Backend '%s' unreachable (%s) — serving %d cached tool(s)",
-                    self._server_name, exc, len(self._tools_cache.items),
-                )
-                return list(self._tools_cache.items)
-            logger.warning("Backend '%s' unreachable (%s) — no tools available yet", self._server_name, exc)
+            logger.warning("Backend '%s' unreachable: %s", self._server_name, exc)
             return []
 
 
@@ -465,21 +459,19 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
                 log_file=log_path,
             )
         client_factory = _create_client_factory(Client(transport))
-        provider = _ResilientProxyProvider(client_factory, s["name"])
+        provider = _NamedProxyProvider(client_factory, s["name"])
         providers.append(provider)
         proxy = FastMCP(name=s["name"])
         proxy.add_provider(provider)
         mcp.mount(proxy, namespace=s["name"])
 
-    # Eagerly seed each provider's tool cache so tools are visible from the first
-    # client request. Without this, tools only appear after the first successful
-    # tools/list call, meaning they're invisible on the first check after startup.
-    # _ResilientProxyProvider._list_tools never raises — offline servers log a warning
-    # and leave the cache empty (stale fallback has nothing to serve until they come up).
+    # Startup connectivity check: poll each backend once so the logs show which
+    # servers are reachable. Does not cache results for serving — each tools/list
+    # request from a client polls backends live.
     for provider in providers:
         tools = await provider._list_tools()
         if tools:
-            logger.info("Server '%s': %d tool(s) loaded", provider._server_name, len(tools))
+            logger.info("Server '%s': %d tool(s) available", provider._server_name, len(tools))
 
     app = mcp.http_app(stateless_http=True)
 

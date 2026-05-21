@@ -202,12 +202,12 @@ mcp.mount(proxy, namespace="crm")
 
 `log_file=Path("/dev/null")` suppresses stdio subprocess startup noise (stderr). The subprocess's stderr defaults to `sys.stderr`, which causes startup messages from the subprocess to leak into daemon output.
 
-### Resilient tool listing for offline backends (_ResilientProxyProvider)
-`mount()` is lazy — each `tools/list` call fetches fresh from the backend. If the backend is offline, `ProxyProvider._list_tools()` raises an exception. FastMCP catches it in `_collect_list_results` and logs a warning, but returns no tools for that server — so tools disappear from Claude's view.
+### tools/list is always live — no stale-cache fallback
+`ProxyProvider._list_tools()` always opens a fresh connection to the backend; it never reads from the cache for listing (the cache exists only for tool-execution lookups via `call_tool`). This means the tool list accurately reflects which backends are reachable at the time of the request.
 
-MCP has no namespace-based tool listing and no sub-server delegation, so the MCP client (Claude) cannot query the backend directly. The only fix is to keep tools listed at the proxy layer.
+MCP has no namespace-based tool listing and no sub-server delegation. Claude caches its tool list in its context window; the user must explicitly refresh to trigger a new `tools/list` call. When they do, only currently-online backends appear — which is the correct dynamic behavior.
 
-`_ResilientProxyProvider` subclasses `ProxyProvider` to fall back to the stale `_tools_cache` on error. After the first successful `tools/list`, the tool list is cached (ProxyProvider stores it in `_tools_cache`). Subsequent failures return the cached list with a WARNING log. Tools remain visible even when the backend is offline; calling them will still fail until the backend is back up.
+`_NamedProxyProvider` is a thin subclass of `ProxyProvider` that catches connection errors and logs a warning with the human-readable server name, then returns `[]`. Without it, `FastMCP._collect_list_results` still logs a warning, but the provider identity in the message is less readable.
 
 `import_server` is deprecated and hangs forever on servers that don't advertise `resources` capability. Do not use it.
 
