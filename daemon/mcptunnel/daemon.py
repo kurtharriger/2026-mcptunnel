@@ -316,6 +316,7 @@ class _ResilientProxyProvider(ProxyProvider):
                     self._server_name, exc, len(self._tools_cache.items),
                 )
                 return list(self._tools_cache.items)
+            logger.warning("Backend '%s' unreachable (%s) — no tools available yet", self._server_name, exc)
             return []
 
 
@@ -455,11 +456,13 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
         elif stype == "streamable_http":
             transport = StreamableHttpTransport(s["url"])
         else:
+            log_path = Path.home() / ".mcptunnel" / f"server_{s['name']}.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
             transport = StdioTransport(
                 command=s["command"],
                 args=s.get("args", []),
                 cwd=s.get("cwd"),
-                log_file=Path("/dev/null"),  # suppress subprocess startup noise
+                log_file=log_path,
             )
         client_factory = _create_client_factory(Client(transport))
         provider = _ResilientProxyProvider(client_factory, s["name"])
@@ -474,7 +477,9 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
     # _ResilientProxyProvider._list_tools never raises — offline servers log a warning
     # and leave the cache empty (stale fallback has nothing to serve until they come up).
     for provider in providers:
-        await provider._list_tools()
+        tools = await provider._list_tools()
+        if tools:
+            logger.info("Server '%s': %d tool(s) loaded", provider._server_name, len(tools))
 
     app = mcp.http_app(stateless_http=True)
 
