@@ -455,6 +455,7 @@ async def build_app(cfg: dict[str, Any], start_time: float, add_key_auth: bool =
             transport = StdioTransport(
                 command=s["command"],
                 args=s.get("args", []),
+                env=s.get("env") or None,
                 cwd=s.get("cwd"),
                 log_file=log_path,
             )

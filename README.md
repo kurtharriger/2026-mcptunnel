@@ -66,6 +66,19 @@ mcptunnel server add myserver --type sse https://example.com/sse   # SSE
 mcptunnel server list
 ```
 
+If a stdio server needs environment variables (e.g. API keys not available in a launchd service environment):
+
+```bash
+mcptunnel server env set myserver API_KEY abc123   # set a variable
+mcptunnel server env unset myserver API_KEY        # remove a variable
+```
+
+Or pass `--env` when adding the server:
+
+```bash
+mcptunnel server add --env API_KEY=abc123 myserver uv run myserver
+```
+
 ### 5. Run
 
 ```bash
@@ -93,7 +106,7 @@ The MCP URL is printed to stdout on startup.
   "auth_key": "<64-hex>",
   "registration_key": "<64-hex>",
   "servers": [
-    { "name": "crm", "command": "uv", "args": ["run", "crm"] }
+    { "name": "crm", "command": "uv", "args": ["run", "crm"], "env": { "API_KEY": "abc123" } }
   ],
   "serve": {
     "host": "127.0.0.1",
@@ -131,7 +144,10 @@ https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 | `mcptunnel server list` | List configured MCP backends |
 | `mcptunnel server add NAME CMD [ARGS...]` | Add a stdio MCP backend |
 | `mcptunnel server add --type sse\|streamable_http NAME URL` | Add a remote MCP backend |
+| `mcptunnel server add --env KEY=VALUE NAME CMD` | Add a stdio backend with env vars (repeatable) |
 | `mcptunnel server remove <name>` | Remove an MCP backend |
+| `mcptunnel server env set NAME KEY VALUE` | Set an env var on an existing server |
+| `mcptunnel server env unset NAME KEY` | Remove an env var from a server |
 | `mcptunnel check [--json]` | Validate config, list available tools, exit |
 | `mcptunnel url [--json]` | Print configured MCP URLs |
 | `mcptunnel service install` | Install and start as a macOS launchd user agent |

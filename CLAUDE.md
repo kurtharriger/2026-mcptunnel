@@ -144,7 +144,10 @@ Pending requests live in-memory in the DO. If the DO hibernates mid-request, pro
 | `mcptunnel server add NAME CMD [ARGS...]` | Add a stdio server (subprocess). |
 | `mcptunnel server add --type sse NAME URL` | Add an SSE server. |
 | `mcptunnel server add --type streamable_http NAME URL` | Add a streamable HTTP server. |
+| `mcptunnel server add --env KEY=VALUE NAME CMD` | Add a stdio server with env vars (repeatable). |
 | `mcptunnel server remove NAME` | Remove a server by name. |
+| `mcptunnel server env set NAME KEY VALUE` | Set an env var on an existing stdio server. |
+| `mcptunnel server env unset NAME KEY` | Remove an env var from a server. |
 | `mcptunnel check [--json]` | Validate config, list available tools, exit. |
 | `mcptunnel url [--json]` | Print configured MCP URLs. |
 | `mcptunnel config set KEY VALUE` | Set a config field. Keys: `auth_key`, `registration_key`, `serve.host`, `serve.port`, `tunnel.relay_url`, `tunnel.tunnel_auth_key`. Creates parent section if needed. |

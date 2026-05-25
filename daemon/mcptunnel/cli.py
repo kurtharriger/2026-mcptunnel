@@ -71,9 +71,21 @@ def main() -> None:
                          help="Arguments passed to the command (stdio only)")
     add_cmd.add_argument("--description", default=None, metavar="TEXT",
                          help="Human-readable description of this server (shown in LLM instructions)")
+    add_cmd.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                         help="Environment variable for the server subprocess (repeatable)")
 
     rm_cmd = server_sub.add_parser("remove", help="Remove an MCP server by name")
     rm_cmd.add_argument("name", help="Server name to remove")
+
+    env_cmd = server_sub.add_parser("env", help="Manage per-server environment variables")
+    env_sub = env_cmd.add_subparsers(dest="env_command")
+    env_set_cmd = env_sub.add_parser("set", help="Set an environment variable for a server")
+    env_set_cmd.add_argument("name", help="Server name")
+    env_set_cmd.add_argument("key", help="Environment variable name")
+    env_set_cmd.add_argument("value", help="Environment variable value")
+    env_unset_cmd = env_sub.add_parser("unset", help="Remove an environment variable from a server")
+    env_unset_cmd.add_argument("name", help="Server name")
+    env_unset_cmd.add_argument("key", help="Environment variable name to remove")
 
     check_cmd = sub.add_parser("check", help="Validate config and list available tools, then exit")
     check_cmd.add_argument("--json", dest="output_json", action="store_true", help="Output as JSON")
@@ -123,7 +135,7 @@ def main() -> None:
     # --- server: manage MCP backends ---
     elif command == "server":
         if not args.server_command:
-            print("Usage: mcptunnel server {list,add,remove}", file=sys.stderr)
+            print("Usage: mcptunnel server {list,add,remove,env}", file=sys.stderr)
             sys.exit(1)
         cfg = _load_or_exit(args.config)
         if args.server_command == "list":
@@ -151,6 +163,12 @@ def main() -> None:
                 entry = {"name": args.name, "type": stype, "url": args.exec_command}
             if args.description:
                 entry["description"] = args.description
+            if args.env:
+                env: dict[str, str] = {}
+                for kv in args.env:
+                    k, _, v = kv.partition("=")
+                    env[k] = v
+                entry["env"] = env
             servers.append(entry)
             cfg_mod.save(cfg, args.config)
             print(f"Added server '{args.name}'.", file=sys.stderr)
@@ -163,6 +181,29 @@ def main() -> None:
                 sys.exit(1)
             cfg_mod.save(cfg, args.config)
             print(f"Removed server '{args.name}'.", file=sys.stderr)
+        elif args.server_command == "env":
+            if not getattr(args, "env_command", None):
+                print("Usage: mcptunnel server env {set,unset}", file=sys.stderr)
+                sys.exit(1)
+            servers = cfg.get("servers", [])
+            server = next((s for s in servers if s["name"] == args.name), None)
+            if server is None:
+                print(f"No server named '{args.name}'.", file=sys.stderr)
+                sys.exit(1)
+            if args.env_command == "set":
+                server.setdefault("env", {})[args.key] = args.value
+                cfg_mod.save(cfg, args.config)
+                print(f"Set {args.key} on server '{args.name}'.", file=sys.stderr)
+            elif args.env_command == "unset":
+                env_dict = server.get("env", {})
+                if args.key not in env_dict:
+                    print(f"Key '{args.key}' not set on server '{args.name}'.", file=sys.stderr)
+                    sys.exit(1)
+                del env_dict[args.key]
+                if not env_dict:
+                    server.pop("env", None)
+                cfg_mod.save(cfg, args.config)
+                print(f"Unset {args.key} on server '{args.name}'.", file=sys.stderr)
 
     # --- run: serve and/or tunnel ---
     elif command == "run":
