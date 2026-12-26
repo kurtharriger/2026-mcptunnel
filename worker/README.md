@@ -46,9 +46,11 @@ Cloudflare creates the DNS record automatically — no manual DNS setup required
 
 ## Auth
 
-Auth is fully stateless — no credentials stored in the Worker or Durable Object:
+No raw credentials are stored in the Worker or Durable Object:
 
-- **`auth_key`**: validated on `/mcp` and `/health` by comparing `sha256(?key=K)[:16]` against `key_id` in the path
-- **`registration_key`**: validated on `/connect` by comparing `sha256(Authorization: Bearer <token>)[:16]` against `registration_id` in the path
+- **`registration_key`**: validated on `/connect` by comparing `sha256(Authorization: Bearer <token>)[:16]` against `registration_id` in the path. After authentication, the daemon's `key_id` is bound to its WebSocket attachment, which survives hibernation.
+- **`auth_key`**: validated on `/mcp` and `/health` by requiring `sha256(?key=K)[:16]` to match both the path `key_id` and the authenticated daemon's bound `key_id`.
 
-A cold DO with no active daemon connection is an empty shell — costs nothing, no cleanup needed.
+Both endpoints return `503` if there is no authenticated, bound daemon connection. Existing sockets established before the key-binding update must reconnect after deployment; no URL or key changes are necessary. The binding disappears when the socket closes, so no cleanup is needed.
+
+Run the local authorization regression tests with `npm test`.

@@ -81,9 +81,9 @@ https://tunnel.kurtharriger.com/{registration_id}/{key_id}/mcp?key=<auth_key>
 - **`registration_key`** — validates daemon WebSocket connects. Sent as `Authorization: Bearer <RT>` on the WebSocket upgrade — never in a URL. Client-generated.
 - **`tunnel_auth_key`** (optional) — operator-controlled shared secret. Set via `wrangler secret put TUNNEL_AUTH_KEY` on the Worker; stored in `tunnel.tunnel_auth_key` in client config. Sent as `X-Tunnel-Auth-Key` header on WebSocket upgrade. Allows a shared-relay operator to restrict who may register tunnels, similar to a Tailscale auth key.
 
-Worker validation is **fully stateless** — no credentials stored in the DO:
-- MCP/health: `sha256(?key=K)[:16] == key_id` from path
-- Daemon connect: `sha256(Bearer token)[:16] == registration_id` from path; `X-Tunnel-Auth-Key == TUNNEL_AUTH_KEY` (if env var set)
+Worker validation stores no raw credentials in the DO:
+- Daemon connect: `sha256(Bearer token)[:16] == registration_id` from path; `X-Tunnel-Auth-Key == TUNNEL_AUTH_KEY` (if env var set). Only after these checks, bind the path `key_id` to the authenticated WebSocket attachment.
+- MCP/health: `sha256(?key=K)[:16] == key_id` from path **and** the path `key_id` must equal the key ID bound to the active daemon socket. Never use a client-supplied key ID as the sole authorization check. Unbound or disconnected sockets fail closed with HTTP 503.
 
 If the full MCP URL leaks (logs, browser history, screenshot): attacker can call your MCP tools, but **cannot impersonate your daemon** — they have `auth_key` and `key_id`, but not `registration_key` or `tunnel_auth_key`.
 
@@ -95,7 +95,7 @@ The `registration_key` *is* sent as a Bearer token because it goes on the WebSoc
 
 ### DO storage: none
 
-Auth is stateless so there's nothing to store or clean up. A cold DO with no active connection is an empty shell. No 30-day alarm needed — if you want to reset a slot, generate new keys.
+The authorized key ID is stored in the WebSocket attachment, which survives hibernation but disappears when the socket closes. There is no Durable Object database state to clean up. Pre-update sockets must reconnect after deployment before requests are accepted.
 
 ---
 
@@ -105,7 +105,7 @@ Auth is stateless so there's nothing to store or clean up. A cold DO with no act
 Worker: idFromName(registration_id)  →  TunnelSession DO
 ```
 
-`registration_id = sha256(registration_key)[:16]` is the stable routing ID. The DO validates auth statelessly on every request — no stored key set, no stored RT hash.
+`registration_id = sha256(registration_key)[:16]` is the stable routing ID. The DO validates the client hash and the active socket's bound key ID on every request — no stored raw keys or persistent registration database.
 
 ---
 
@@ -117,7 +117,7 @@ Daemon WebSocket upgrade:
 
 Daemon → DO on connect:
   { "type": "hello", "version": "0.1.0", "hostname": "...", "servers": ["crm", ...] }
-  Informational only — no keys; auth is stateless.
+  Informational only — no keys; binding is established in the authenticated upgrade.
 
 DO → Daemon (per MCP request):
   { "requestId": "uuid", "headers": { ... }, "body": "<json string>" }

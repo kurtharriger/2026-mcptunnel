@@ -6,9 +6,9 @@
  *   registration_id = sha256(registration_key)[:16]  — first path segment, routes to this DO
  *   key_id          = sha256(auth_key)[:16]           — second path segment, MCP request auth
  *
- * Auth is fully stateless — no credentials stored in the DO:
- *   Daemon connect:  sha256(Authorization: Bearer <RT>)[:16] == registration_id in path
- *   MCP/health:      sha256(?key=K)[:16]               == key_id in path
+ * Auth keeps no raw credentials in the DO:
+ *   Daemon connect:  validate registration token and bind key_id to the authenticated socket
+ *   MCP/health:      sha256(?key=K)[:16] == key_id in path == socket's authorized key_id
  *
  * The DO holds no persistent storage. Daemon info and stats are in-memory and reset on
  * hibernation, which is acceptable — the WebSocket survives hibernation and MCP requests
@@ -16,12 +16,12 @@
  *
  * Lifecycle:
  *   1. Daemon connects to /{registration_id}/{key_id}/connect
- *        → RT validated via hash; WebSocket accepted.
+ *        → RT validated via hash; WebSocket accepted with its authorized key ID.
  *        → Daemon sends hello: {type:"hello", version, hostname, servers}
  *   2. claude.ai POST /{registration_id}/{key_id}/mcp?key=K
- *        → key validated via hash; request forwarded to daemon over WebSocket.
+ *        → key validated against the authenticated socket; request forwarded over WebSocket.
  *   3. Monitoring GET /{registration_id}/{key_id}/health?key=K
- *        → key validated; sends health_request to daemon over WebSocket and returns
+ *        → key validated against the authenticated socket; sends health_request and returns
  *          the live daemon response plus relay-side stats. If daemon doesn't respond
  *          within 5s, returns a 504 in the daemon field.
  */
@@ -52,7 +52,7 @@ export class TunnelSession implements DurableObject {
     const keyId = parts[1] ?? '';
     const endpoint = parts[2] ?? '';
 
-    if (endpoint === 'connect') return this.handleDaemonUpgrade(request, registrationId);
+    if (endpoint === 'connect') return this.handleDaemonUpgrade(request, registrationId, keyId);
     if (endpoint === 'mcp')     return this.handleMcpRequest(request, url, keyId);
     if (endpoint === 'health')  return this.handleHealth(request, url, keyId);
 
@@ -62,7 +62,7 @@ export class TunnelSession implements DurableObject {
   // ---------- Daemon WebSocket ----------
 
   /** Validate registration token from Authorization header and accept the daemon WebSocket. */
-  private async handleDaemonUpgrade(request: Request, registrationId: string): Promise<Response> {
+  private async handleDaemonUpgrade(request: Request, registrationId: string, keyId: string): Promise<Response> {
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('Expected WebSocket upgrade', { status: 426 });
     }
@@ -74,6 +74,9 @@ export class TunnelSession implements DurableObject {
 
     const tunnelKeyError = this.checkTunnelAuthKey(request);
     if (tunnelKeyError) return tunnelKeyError;
+    if (!/^[0-9a-f]{16}$/.test(keyId)) {
+      return new Response('Invalid key identifier', { status: 400 });
+    }
 
     // Disconnect any existing daemon — new connection takes over
     for (const ws of this.state.getWebSockets('daemon')) {
@@ -82,6 +85,9 @@ export class TunnelSession implements DurableObject {
 
     const [client, server] = Object.values(new WebSocketPair());
     this.state.acceptWebSocket(server, ['daemon']);
+    // Only the authenticated registration handshake can set this binding.
+    // Attachments survive Durable Object hibernation without storing raw keys.
+    server.serializeAttachment({ keyId });
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -145,14 +151,8 @@ export class TunnelSession implements DurableObject {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
 
-    const key = url.searchParams.get('key') ?? '';
-    const keyError = await this.validateKey(key, keyId);
-    if (keyError) return keyError;
-
-    const daemons = this.state.getWebSockets('daemon');
-    if (daemons.length === 0) {
-      return withCors(jsonError(503, 'Daemon not connected — run: mcptunnel daemon'));
-    }
+    const daemon = await this.authorizeDaemon(url, keyId);
+    if (daemon instanceof Response) return withCors(daemon);
 
     const requestId = crypto.randomUUID();
     const bodyText = await request.text();
@@ -174,7 +174,7 @@ export class TunnelSession implements DurableObject {
       }, REQUEST_TIMEOUT_MS);
 
       this.pending.set(requestId, { resolve, timeoutId });
-      daemons[0].send(JSON.stringify({ requestId, headers, body: bodyText }));
+      daemon.send(JSON.stringify({ requestId, headers, body: bodyText }));
     }).then(withCors);
   }
 
@@ -185,32 +185,26 @@ export class TunnelSession implements DurableObject {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
 
-    const key = url.searchParams.get('key') ?? '';
-    const keyError = await this.validateKey(key, keyId);
-    if (keyError) return keyError;
+    const daemon = await this.authorizeDaemon(url, keyId);
+    if (daemon instanceof Response) return withCors(daemon);
 
-    const daemons = this.state.getWebSockets('daemon');
-    const connected = daemons.length > 0;
-
-    // Ask the daemon for its live health data. Timeout after 5s.
+    // Ask the authorized daemon for its live health data. Timeout after 5s.
     let daemonData: unknown = null;
-    if (connected) {
-      const requestId = crypto.randomUUID();
-      const daemonResp = await new Promise<Response>((resolve) => {
-        const timeoutId = setTimeout(() => {
-          this.pending.delete(requestId);
-          resolve(new Response(JSON.stringify({ error: 'timeout' }), {
-            headers: { 'content-type': 'application/json' },
-          }));
-        }, 5_000);
-        this.pending.set(requestId, { resolve, timeoutId });
-        daemons[0].send(JSON.stringify({ type: 'health_request', requestId }));
-      });
-      try { daemonData = await daemonResp.json(); } catch { /* leave null */ }
-    }
+    const requestId = crypto.randomUUID();
+    const daemonResp = await new Promise<Response>((resolve) => {
+      const timeoutId = setTimeout(() => {
+        this.pending.delete(requestId);
+        resolve(new Response(JSON.stringify({ error: 'timeout' }), {
+          headers: { 'content-type': 'application/json' },
+        }));
+      }, 5_000);
+      this.pending.set(requestId, { resolve, timeoutId });
+      daemon.send(JSON.stringify({ type: 'health_request', requestId }));
+    });
+    try { daemonData = await daemonResp.json(); } catch { /* leave null */ }
 
     const body = JSON.stringify({
-      connected,
+      connected: true,
       daemon: daemonData,
       stats: {
         totalRequests: this.totalRequests,
@@ -223,7 +217,7 @@ export class TunnelSession implements DurableObject {
     return withCors(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
   }
 
-  // ---------- Auth (stateless) ----------
+  // ---------- Auth ----------
 
   /**
    * Validate daemon registration token: sha256(rt)[:16] must equal registrationId from path.
@@ -252,16 +246,28 @@ export class TunnelSession implements DurableObject {
     return null;
   }
 
-  /**
-   * Validate MCP access key: sha256(key)[:16] must equal keyId from path.
-   * Stateless — no stored key set; the hash relationship is the auth.
-   */
-  private async validateKey(key: string, keyId: string): Promise<Response | null> {
+  /** Authenticate the client and return only the socket bound to that key ID. */
+  private async authorizeDaemon(url: URL, keyId: string): Promise<WebSocket | Response> {
+    const key = url.searchParams.get('key') ?? '';
     if (!key) return new Response('Missing key', { status: 401 });
     if ((await sha256hex(key)).slice(0, 16) !== keyId) {
       return new Response('Invalid key', { status: 403 });
     }
-    return null;
+
+    const daemons = this.state.getWebSockets('daemon').filter(ws => ws.readyState === WebSocket.OPEN);
+    if (daemons.length !== 1) {
+      return jsonError(503, 'Daemon not connected or reconnecting');
+    }
+    const daemon = daemons[0];
+    const attachment = daemon.deserializeAttachment();
+    // Fail closed on sockets established before this change. Reconnect to bind them.
+    if (!attachment || typeof attachment.keyId !== 'string') {
+      return jsonError(503, 'Daemon must reconnect to establish key binding');
+    }
+    if (attachment.keyId !== keyId) {
+      return new Response('Invalid key', { status: 403 });
+    }
+    return daemon;
   }
 }
 

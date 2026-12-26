@@ -15,7 +15,7 @@ claude.ai
 1. Local daemon connects **out** to the relay via WebSocket — no open ports, works through NAT/firewalls.
 2. The relay's Durable Object holds that WebSocket and forwards incoming MCP HTTP requests to it.
 3. The daemon processes each request against your local MCP servers and sends the response back.
-4. Auth is stateless — no credentials stored on the relay. Two keys, two roles:
+4. Auth binds the daemon's authorized key ID to its authenticated WebSocket; no raw credentials are stored on the relay. Two keys, two roles:
    - `auth_key`: in the MCP URL (`?key=K`), shared with clients
    - `registration_key`: WebSocket handshake only (`Authorization: Bearer`), never in a URL
 

@@ -5,7 +5,7 @@ Tunnel relay protocol (daemon ↔ Cloudflare DO):
   Daemon → DO on connect:
     {"type":"hello","version":"...","hostname":"...","servers":[...]}
     Sent immediately after WebSocket handshake (registration_key sent as Bearer token in upgrade headers).
-    Informational only — key auth is stateless (sha256 hash in URL path).
+    Informational only — the relay binds the key ID during the authenticated upgrade.
 
   DO → daemon (per MCP request):
     {"requestId":"uuid","headers":{...},"body":"<json or SSE string>"}
@@ -195,7 +195,7 @@ async def run(cfg: dict[str, Any], app_holder: _AppHolder | None = None) -> None
             "configured_servers": [s["name"] for s in servers],
         }
 
-    # Hello carries informational fields only — key auth is stateless (hash in URL path)
+    # Hello carries informational fields only — the relay binds key_id during the upgrade.
     hello = json.dumps({
         "type": "hello",
         "version": _VERSION,

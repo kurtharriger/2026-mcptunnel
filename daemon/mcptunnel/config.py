@@ -59,7 +59,7 @@ def derive_key_id(auth_key: str) -> str:
     Derive the public key identifier from the auth key.
 
     Second path segment: /{registration_id}/{key_id}/mcp
-    Allows the worker to validate ?key=K statelessly (sha256(K)[:16] == key_id)
+    Allows the worker to validate ?key=K against the key_id bound to the authenticated daemon.
     without storing any key set.
     """
     return hashlib.sha256(auth_key.encode()).hexdigest()[:16]
